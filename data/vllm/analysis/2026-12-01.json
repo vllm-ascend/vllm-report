@@ -1,0 +1,1297 @@
+{
+  "date": "2026-12-01",
+  "repo": "vllm-project/vllm",
+  "generated_at": "2026-12-02T22:56:48.611847+08:00",
+  "daily_summary": "当日变更集中在几个方向：一是 ROCm 内核稳定性与性能，包括 GLM sparse indexer 的 Triton 去特化以避免服务中重编译、kpool tail 写入越界保护、W4A16 profiler 标签细化，以及把 gfx942 上 Kimi-K3 的 MXFP4→int4 专用路径升级为通用 int4_per_group_32 在线 MoE 量化；二是 MoE/量化基础设施重构，FP8 oracle 把权重布局转换从集中式 backend 分支迁移到各 experts 类可选的 prepare_fp8_weights 静态方法；三是 batch invariance 相关修复（MoE LoRA 禁用 one-shot fused kernel、Blackwell Qwen3-30B-FP8 调优表项、XPU 自动选 Triton punica）；另有编译装饰器向后兼容、DeepSeek-V3.2 MTP 量化 mapper、LLaVA vision tower LoRA 行映射、EC Mooncake control client 连接生命周期重构、RL IPC 权重传输同步修复，以及 CI/mypy 与 recipe 文档更新。",
+  "ascend_impact_summary": "当日绝大多数 commit 属于 ROCm/CUDA 特定内核、模型实现、测试或 CI/文档，对 vllm-ascend 无接口或行为影响。唯一需要关注的是 MoE FP8 权重转换契约的重构：FusedMoEExperts.convert_fp8_weights 被移除，改为可选的静态 prepare_fp8_weights，convert_to_fp8_moe_kernel_format 的入参从 fp8_backend 改为 experts_cls，并删除了 Fp8MoeBackend.OOT 分支。若 vllm-ascend 通过 Platform.get_moe_backends 提供 OOT MoE experts 并自定义 FP8 权重布局，或在自定义量化方法中调用该转换函数，则需要同步迁移并补充测试；其余变更不涉及 Platform/Worker/AttentionBackend/Scheduler 等 Ascend 直接继承的稳定接口。",
+  "commits": [
+    {
+      "sha": "56d15750634df2cc163c1b1171584bec37393b60",
+      "comment": "修复两个 ROCm GLM sparse indexer Triton kernel 在服务中因 token 数、batch 数、block table 宽度、cache block 数变化而反复特化重编译的问题，同时给 kpool tail cache 写入加越界保护。实现上：_cp_gather_indexer_quant_cache_kernel 与 gfx950 版本把 num_tokens/num_batches/block_table_width/num_blocks 加入 do_not_specialize（gfx950 版本还把 BLOCK_TABLE_WIDTH/NUM_BLOCKS 从 constexpr 改为运行时参数）；_kpool_tail_seed_kernel 增加 num_tail_blocks 参数并在 blk >= num_tail_blocks 时直接 return；_kpool_decode_update_batched_kernel 增加 num_tail_blocks 并计算 tail_valid，负/越界 slot 读 block 0 且跳过 stash；_expand_pools_and_append_tail_kernel 对 seq_lens_ptr 关闭对齐特化以覆盖 positions[token_start:] 的不同对齐。新增测试覆盖跨 shape 只编译一次以及越界不写 sentinel 内存。风险较低，属纯 ROCm 路径；需注意 do_not_specialize 对性能的微小影响和 num_tail_blocks 传参一致性。",
+      "tags": [
+        "bugfix",
+        "performance",
+        "low-risk",
+        "attention",
+        "rocm"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[ROCm][Bugfix] Stop post-warmup Triton recompiles and bound kpool tail indices in the GLM sparse indexer (#70549)\n\nSigned-off-by: Andreas Karatzas <akaratza@amd.com>\nCo-authored-by: zzw09773 <88147279+zzw09773@users.noreply.github.com>\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "919b820ee3ac2e323b742298b02d50b6e1bef34c",
+      "comment": "为 Blackwell 上 Qwen3-30B-A3B-FP8（TP=1，block 128x128，hidden 2048，intermediate 768）新增 batch-invariant MoE 调优配置。实现只是在 _BATCH_INVARIANT_MOE_CONFIGS 中追加一个 key -> _MoEConfig(64,128,128,4,4)。命中条件严格（平台、量化方案、block shape、模型维度全部匹配），不影响其他形状的默认配置，风险很低。",
+      "tags": [
+        "performance",
+        "low-risk",
+        "quantization",
+        "moe",
+        "batch-invariance"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][MoE] Tune batch-invariant Qwen3-30B FP8 on Blackwell (#69184)\n\nSigned-off-by: Yifan Feng <evanfengff@gmail.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>\nCo-authored-by: Wentao Ye <44945378+yewentao256@users.noreply.github.com>"
+    },
+    {
+      "sha": "d511f16fe821e99dc07f4fbf934dcc157f6d7f77",
+      "comment": "修复 LLaVA vision tower 的 LoRA/embedding 行映射未计入 CLIP CLS token 行的问题。LlavaForConditionalGeneration.get_mm_mapping 之前直接返回 (num_mm_embeds, num_mm_embeds)，当 vision_config 为 CLIPVisionConfig 时，vision tower 实际输出包含 CLS token，导致 mm embedding 行数与 vision token 行数不一致。修复用 get_vision_encoder_info 计算每张图的 vision tokens、selected tokens，并以 num_images = num_mm_embeds // num_selected_tokens 返回实际的 vision 行数。风险低，仅影响 CLIP 视觉塔分支；需保证 get_num_selected_vision_tokens 返回非零以避免除零。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "lora",
+        "model-executor"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][LoRA] Account for CLIP CLS rows in LLaVA tower mappings (#61799)\n\nSigned-off-by: wuyaole <112309453+LeslieWylie@users.noreply.github.com>\nCo-authored-by: wuyaole <112309453+LeslieWylie@users.noreply.github.com>"
+    },
+    {
+      "sha": "16316f6846bb0435aa5d0cbae702aaa3aacfa774",
+      "comment": "在 ROCm RDNA hybrid W4A16 的 profiler scope 标签中加入 group size 与 sym/asym 信息。实现是在 _rdna_hybrid_w4a16_apply_impl 中根据 w_zp 是否为 None 计算 symmetry，并在 wvsplitk_int4 与 hybrid_triton_w4a16 两个 scope 字符串后追加 g={group_size} {symmetry}，便于 profiler 区分不同变体。纯字符串变更，风险低。",
+      "tags": [
+        "chore",
+        "low-risk",
+        "quantization",
+        "rocm"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[ROCm] W4A16: add group size and sym/asym to profiler scope labels (#55742)\n\nSigned-off-by: Matthias Gehre <matthias.gehre@amd.com>\nCo-authored-by: Douglas Lehr <91553416+dllehr-amd@users.noreply.github.com>"
+    },
+    {
+      "sha": "ce2dbdb09c4625d2702356794770d51c15e270dc",
+      "message": "[CI][KV Events] Hold test ports until the publishers bind them (#70363)\n\nSigned-off-by: bogdan-petkovic <bpetkovi@amd.com>\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "4c936b1141b825a70c2cec31b9f775f9bbe321bf",
+      "comment": "修复 MoE LoRA 在 batch invariance 下追加 token 会改变已有行结果的问题。原因是 one-shot fused kernel 的归约/残差 round 路径与 batch 大小相关，会引入与批次顺序相关的舍入。实现是在 _fused_moe_lora 的 fast path 条件中加入 not envs.VLLM_BATCH_INVARIANT，BI 开启时改走 shrink/expand 两 kernel 路径，使归约顺序和残差 round 固定。新增测试验证在 FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS+1 与 -1 两种 batch 下已有行完全一致，并更新文档说明。风险低，代价仅是 BI 模式下多一次 kernel 调用，不影响非 BI 路径。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "lora",
+        "batch-invariance"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][LoRA] Fix MoE LoRA batch invariance (#70791)\n\nSigned-off-by: Tony Lin <tony.lin@intel.com>"
+    },
+    {
+      "sha": "c98998bb4eaf8f9f6f5f056b9c5a2effe5a3eef2",
+      "comment": "修复 Inkling2 SM100 decode attention 中 mbarrier phase 未被完整观测的问题。_verify_mma 给 tcgen05_mma 增加 mbarrier_preds=[j + STAGES < num_iters, i < num_iters]，使每次 MMA 的完成 barrier 只在对应阶段/迭代有效时才被等待，并仅在 num_iters > 0 时执行 tcgen05_commit(o_final) 避免空迭代误 commit；_verify_softmax 把 o_done 的 wait 移到 p 的 store 之前且在 i > 0 时无条件执行，只在 alpha < 1 时读取并缩放 o_tmem，避免漏掉 phase 观测。该改动属于手写 gluon kernel 的同步语义修复，风险中等：phase 计算错误会破坏 decode attention 正确性或引入死锁，但配套测试（模型级）可覆盖。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "attention",
+        "cuda"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][Model] Inkling 2: observe every mbarrier phase in SM100 decode attention (#70200)\n\nSigned-off-by: spectrometerHBH <spectrometerh@gmail.com>\nSigned-off-by: Simon Veitner <sveitner@redhat.com>\nCo-authored-by: Simon Veitner <sveitner@redhat.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>"
+    },
+    {
+      "sha": "08c86d27333cce0d8ac73c587e562394bf1ae0be",
+      "comment": "用 pre-commit/mirrors-mypy 替换自定义的 tools/pre_commit/mypy.py。实现：删除分组跑 mypy 的脚本；在 .pre-commit-config.yaml 新增 mypy hook（pin v1.20.2、--python-version 3.11、additional_dependencies 含 types-* 与 pydantic）；pyproject.toml 增加 files = [\"vllm\", \"tests\"] 与 exclude = [\"/third_party/\"]；全局 exclude 从枚举三个 third_party 目录改为正则 '(^|/)third_party/'；文档更新说明仅 vllm/ 与 tests/ 被 mypy 检查。风险低，但全局 exclude 正则扩大排除范围，需确认不会漏检非预期目录；mypy hook 按文件批次运行，可能比原脚本更慢。",
+      "tags": [
+        "ci",
+        "chore",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[MyPy] Replace `tools/pre_commit/mypy.py` with the `mirrors-mypy` hook (#70922)\n\nSigned-off-by: Harry Mellor <19981378+hmellor@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "1abf1a896682b64bed20b8e3fe1f12eb3c056de8",
+      "comment": "修复 support_torch_compile 装饰后，装饰前已构造的实例调用 __call__ 会因缺少 do_not_compile 属性而进入编译包装逻辑的问题（例如同进程 trainer 侧先构造模型的场景）。实现：保存 old_call = cls.__call__，在新的 __call__ 开头判断 self.__dict__ 中无 do_not_compile 时回退到 old_call，从而保留原始 forward 调用语义与前向 hook。对正常由装饰后 __init__ 构造的 vLLM 模型无行为变化，属于防御性兼容修复，风险低。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "compilation"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][Compile] Keep instances built before support_torch_compile decoration callable (#67686)\n\nSigned-off-by: JonSnow1807 <JonSnow1807@users.noreply.github.com>\nCo-authored-by: JonSnow1807 <JonSnow1807@users.noreply.github.com>"
+    },
+    {
+      "sha": "58386b2e1083cd803c2504b0606aa02760dabf0d",
+      "comment": "新增 MiniCPM5-15B-A2.5B 部署 recipe（YAML），包含模型信息、bf16/int4 变体、tool calling 与 DSpark 投机解码特性、single_node_tp/tep 策略及使用说明。纯文档/配置，不影响运行时代码。",
+      "tags": [
+        "docs",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Recipe] Add MiniCPM5-15B-A2.5B deployment recipe (#70990)\n\nSigned-off-by: cyxu0401 <162444998+cyxu0401@users.noreply.github.com>"
+    },
+    {
+      "sha": "4ea24b5122c0a4b70e3f4ff5e9f970c6867fda27",
+      "message": "[Feature][Rust Frontend] Support mm_payload \"metadata\" in render and metadata-only features in generate (#68274)\n\nSigned-off-by: subhash polisetti <subhashr161347@gmail.com>\nSigned-off-by: Bugen Zhao <i@bugenzhao.com>\nCo-authored-by: Bugen Zhao <i@bugenzhao.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "feature",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "47c00be63473e3aa8f04cfa48404414d190d7750",
+      "message": "[Bugfix][Rust Frontend] Accept LoRA adapter IDs for tokenization (#67616)\n\nSigned-off-by: Suyash Bhattarai <bhattarai.suyash777@gmail.com>\nSigned-off-by: Bugen Zhao <i@bugenzhao.com>\nCo-authored-by: Bugen Zhao <i@bugenzhao.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "bugfix",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "10b1fed689bad89c711ac6c674ac0c73e83e4480",
+      "comment": "MoE oracle 重构第一步：把 FP8 权重布局转换从 convert_to_fp8_moe_kernel_format 内的 backend 分支迁移到各 experts 类。核心变化：(1) 删除 FusedMoEExperts.convert_fp8_weights 基类静态方法，改为专家类可选定义静态 prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale)；(2) convert_to_fp8_moe_kernel_format 签名由 fp8_backend 改为 experts_cls，experts_cls 为 None 时抛 ValueError，并删除 Fp8MoeBackend.OOT 分支；(3) 各 in-tree experts（DeepGemm/BatchedDeepGemm/TritonOrDeepGemm/FlashInfer/Aiter/AiterMxfp8/CPU/Marlin/Humming/TrtLlm 等）新增对应 prepare_fp8_weights，fallback 专家类用 staticmethod 转发表；(4) 各量化方法（Fp8MoEMethod、ModelOpt、Quark、online fp8/mxfp8、compressed-tensors 等）改传 experts_cls=self.experts_cls；(5) 文档更新 OOT 插件契约：不再覆盖 convert_fp8_weights，而是定义可选 prepare_fp8_weights。这是 OOT MoE backend 契约变更，若 vllm-ascend 通过 get_moe_backends 提供专家类并自定义 FP8 布局，需要迁移方法名；另外直接调用 convert_to_fp8_moe_kernel_format 的外部代码需更新签名。风险中等。",
+      "tags": [
+        "refactor",
+        "medium-risk",
+        "quantization",
+        "moe"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "vllm-ascend 若通过 NPUPlatform.get_moe_backends 注册 OOT MoE experts 并用 convert_fp8_weights 自定义 FP8 权重布局，该静态方法已被移除，必须改为可选的静态 prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale)；若 Ascend 侧自定义量化方法调用 convert_to_fp8_moe_kernel_format，需要从 fp8_backend=... 改为 experts_cls=...，并确保 experts_cls 非 None（否则抛 ValueError）。若 Ascend 复用 upstream Fp8MoEMethod 且其 experts 未定义 prepare_fp8_weights，则权重按原样使用，行为兼容。Fp8MoeBackend.OOT 分支删除意味着不再有“OOT backend 走集中转换”的回退路径。",
+        "testing": "需要验证 Ascend FP8/MXFP8 MoE 模型加载后权重布局仍正确（特别是自定义 OOT experts 的 shuffle/pack 逻辑），以及 Fp8MoEMethod 子类在 process_weights_after_loading 中的转换结果。",
+        "needs_test_update": true,
+        "suggested_test_areas": [
+          "vllm_ascend/model_executor/layers/fused_moe（OOT experts 的 prepare_fp8_weights 实现）",
+          "vllm_ascend/quantization（自定义 FP8 MoE 量化方法的权重转换调用）",
+          "tests for Ascend FP8 MoE weight loading / layout"
+        ]
+      },
+      "message": "[MoE oracle][1/N] Move weight conversion onto the experts classes for the FP8 oracle (#70295)\n\nSigned-off-by: Rehan Khan <Rehan.Khan7@ibm.com>\nCo-authored-by: Felix Marty <Felix.Marty@amd.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: IBM Bob <bob@ibm.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "deep_analysis": {
+        "ascend_affected_confirmed": false,
+        "affected_interfaces": [],
+        "adaptation_effort": "low",
+        "adaptation_guide": "",
+        "risk": ""
+      }
+    },
+    {
+      "sha": "28c91b69e64ba2628b744b264948426e0756d95f",
+      "comment": "把 gfx942 上 Kimi-K3 专用的 MXFP4→int4 加载时重打包路径，泛化为通用的 int4_per_group_32 在线 MoE 量化：支持 bf16/block-FP8/MXFP4 作为源，优先使用 gfx942 AITER a16wi4（AiterInt4Experts），否则回退 Triton WNA16 或 emulation（SiTU 无 Triton 时）。实现要点：Mxfp4MoEMethod 删除 _mxfp4_experts_to_int4_gfx942/_use_k3_situ_int4_gfx942 等专用逻辑，新增 dequantize_weight 迭代器；CompressedTensorsW4A8Mxfp4MoEMethod 也提供 dequantize_weight；OnlineMoEMethodBase 增加 requantization 支持；新增 Int4PerGroup32OnlineMoEMethod、quantize_int4_per_group_sym、_quantize_int4_moe_weight、dequantize_mxfp4_e8m0/dequantize_mxfp4_moe_weights；int_wna16 增加 WNA16MoEBackend.AITER 与 _process_weights_aiter/_aiter_int4_repack（分块、小端校验）及 AITER backend 兼容性校验；rocm_aiter_moe 新增 AiterInt4Experts（gfx942-only、SiTU fail-closed、拒绝 apply_router_weight_on_input）；fp8.py 增加 VLLM_FP8_MOE_REQUANT=mxfp4 与 online int4 配置冲突检查。该改动让 int4_per_group_32 从“非 online 方法”变为 online 方法，并在非 ROCm 平台构造时抛 NotImplementedError。主要影响 gfx942 的 FP8/MXFP4 MoE 部署，风险中等（权重重打包、AITER/Triton 回退、内存分块与 tensor-parallel 分片一致性）。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "quantization",
+        "moe",
+        "rocm"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[ROCm][Quantization] Re-quantize block-FP8 MoE experts to int4 on gfx942 (#68150)\n\nSigned-off-by: Xavier Aguilar <xavier.aguilarfruto@amd.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>\nCo-authored-by: Cursor <cursoragent@cursor.com>"
+    },
+    {
+      "sha": "203b1554d011d6cc8c7ea07c8a413340f149b70a",
+      "message": "[Doc][Test] Add Azure Blob Storage LoRAResolver example and az:// profiler URI test (#70912)\n\nSigned-off-by: Johnson Shi <13926417+johnsonshi@users.noreply.github.com>\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>\nCo-authored-by: Jee Jee Li <pandaleefree@gmail.com>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "feature",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "1a71c50986879c84c7499889ce36fa28ebefed5a",
+      "comment": "重构 EC Mooncake control client 的连接生命周期：从每线程缓存 REQ socket 改为单 I/O 线程、每个 peer 一个被 monitor 的 REQ socket，解决连接数无界和断连 peer 不清理的问题。实现包括：ControlClient 内部请求队列 + 单线程 poller，socket 只能由 I/O 线程创建/关闭；context 级 heartbeat（IVL/TIMEOUT/TTL）必须在 socket 创建前设置；_MAX_CONTROL_CONNECTIONS_PER_CLIENT 与 context MAX_SOCKETS 预算，空闲连接驱逐；monitor EVENT_DISCONNECTED 时关闭连接并使拓扑缓存失效；discover_shards 使用 OrderedDict LRU 缓存（_MAX_CACHED_TOPOLOGIES）、在途 discovery 的 endpoint 失效序列跟踪；超时/取消请求清理，close() 优雅停止并释放所有 peer；新增约 600 行测试覆盖连接复用、并发 peer、预算限制、断连驱逐、peer 重启重发现、超时丢弃、缓存副本等。风险中等：ZMQ socket 线程亲和与 monitor teardown 时序细节较多，但实现有超时/异常兜底且测试充分。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "distributed",
+        "ec-connector"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][EC] Bound Mooncake control connections and evict disconnected peers (#70459)\n\nSigned-off-by: hossien dehghan <hossien14988@gmail.com>\nSigned-off-by: Hossein Dehghan <hossien14988@gmail.com>\nSigned-off-by: Tianyu Guo <guoty9@mail2.sysu.edu.cn>\nCo-authored-by: Tianyu Guo <guoty9@mail2.sysu.edu.cn>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "96db747437f1dd46e02d25fa603e75c5c3b8d923",
+      "comment": "XPU 平台在 batch invariance 开启时自动选择 Triton punica wrapper：XPUPlatform.get_punica_wrapper 的 xpu_use_triton_kernel 条件加入 envs.VLLM_BATCH_INVARIANT，从而与 XPU_USE_TRITON_KERNEL=1 等效地返回 PunicaWrapperXPUWithTriton。改动仅 3 行且平台特定，风险低。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "lora",
+        "platforms",
+        "xpu"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[XPU][LoRA] Select Triton automatically for batch invariance (#70474)\n\nSigned-off-by: Tony Lin <tony.lin@intel.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>\nCo-authored-by: Wentao Ye <44945378+yewentao256@users.noreply.github.com>"
+    },
+    {
+      "sha": "c0fb53e63a8cc198743684d2f3e00ef7611c4103",
+      "message": "[Bugfix][HARDWARE][POWER] Restore fp16 dispatch on VSX, block it for INT8 W8A8 MoE (#70069)\n\nSigned-off-by: Rukhaiya <bibirukhaiya123@gmail.com>\nCo-authored-by: Rukhaiya <rukhaiya@dhcp-9-123-12-67.bl1-in.ibm.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "bugfix",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "b57aaeacdd351068a126cc7589a60295989da7cc",
+      "comment": "修复 DeepSeek-V3.2 MTP（draft）loader 未应用量化 checkpoint mapper 的问题。MTP head 作为独立 draft model 加载，不经过 AutoWeightsLoader，因此 get_cache_scale_mapper / get_checkpoint_weight_mapper 未生效，量化权重名（如 weight_scale_inv）与 scale 可能不匹配。实现是在 vllm/models/deepseek_v32/amd/mtp.py 与 nvidia/mtp.py 的 load_weights 开头，当 quant_config 非 None 时用两个 mapper 的并集包装 weights 迭代器。风险低；mapper 为空时行为不变，且只影响 MTP 量化加载路径。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "quantization",
+        "model-executor",
+        "rocm"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][Quantization][Model] Apply the quantization checkpoint mapper in the DeepSeek-V3.2 MTP loaders (#68632)\n\nSigned-off-by: liuyumoye <adeline_ly2023@outlook.com>\nCo-authored-by: liuyumoye <adeline_ly2023@outlook.com>"
+    },
+    {
+      "sha": "ead386adb95c34242b094616bd6091897a82f33e",
+      "comment": "修复 RL IPC 权重传输在未打包（packed=False）发送时，训练侧对权重的写入可能仍在 CUDA stream 上排队、worker 却已通过 IPC 读取导致读到旧值的问题。实现：在 IPCTrainerWeightTransferEngine.send_weights 中把 torch.accelerator.synchronize() 从 _all_gather_and_merge_handles 之后移到构造 IPC handles 之后、_do_send 之前，确保“构造 handle 前的写操作”在 update 通知发出前完成；测试用 torch.cuda._sleep 制造排队写并用 current_stream().query() 验证 update 时写已落地。风险低，仅影响 IPC 传输路径，且为同步语义修正。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "distributed",
+        "weight-transfer",
+        "rl"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[RL][Weight Transfer] IPC: sync the trainer before an unpacked send on one rank (#68578)\n\nSigned-off-by: Aaron Hao <hao-aaron@users.noreply.github.com>\nCo-authored-by: Aaron Hao <hao-aaron@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "8e4ee1afb7a5fd03f7a35acada200c79de9b9ab0",
+      "comment": "该 commit 扩展 Rust 前端对 Python 环境变量设置的建模，并改为在 --args-json 反序列化时逐字段拒绝未实现设置：新增 MediaArgs（media_cache、fetch retries、redirects、pixel/audio 限制、video loader、connector）、request_body_log_level、enable_cohere_api/enable_responses_api_store 的 Fixed<false> 校验、use_modelscope、enforce_strict_tool_calling、LoRA resolver 参数等；Unsupported 从“收集后聚合报错”改为 serde 反序列化即报错，并用 serde_path_to_error 与 failing_key 定位 flatten 组内字段；同时 vllm/v1/utils.py 的 RustFrontendProcessManager 不再丢弃 False/0，而是把所有已解析的非空值传给 Rust。实现上风险集中在 --args-json 的错误定位与 flatten 字段处理，但仅影响 Rust 前端启动校验；不涉及 vLLM 引擎、worker 或平台接口。",
+      "tags": [
+        "refactor",
+        "low-risk",
+        "entrypoints",
+        "rust-frontend"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Rust Frontend] Refuse env-only settings the Rust frontend does not implement (#70332)\n\nSigned-off-by: Bugen Zhao <i@bugenzhao.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "452e4f4e2d039f69615f5940a5789679bdf50bc1",
+      "comment": "为 Hopper 原生 sparse FA3 启用 ShardQ：FlashAttnMLASparseImpl 声明 supports_shardq=True，并将 forward_mqa 从只接受 (q_nope, q_rope) 元组改为也接受拼接后的 packed q，按 kv_lora_rank 切分吸收后的 query 与 RoPE 列。改动仅涉及 CUDA Hopper 的 FlashAttention sparse MLA 后端及其单测，并更新 AttentionConfig 文档。无跨平台接口变更。",
+      "tags": [
+        "performance",
+        "attention",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][Attention] Enable ShardQ for Hopper native sparse FA3 (#69125)\n\nSigned-off-by: wjinxu <105263726+wjinxu@users.noreply.github.com>"
+    },
+    {
+      "sha": "ef85c05f93155ca3f50faae447fb42b3f1e3145a",
+      "comment": "CPUExpertsMxfp4 在其 supported routing methods 中加入 RoutingMethodType.DeepSeekV3，使 CPU MXFP4 MoE 专家实现接受 DeepSeekV3 路由方式。属于 CPU 专属后端的单点修复，无接口变化，不影响 NPU 平台。",
+      "tags": [
+        "bugfix",
+        "moe",
+        "cpu",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][CPU] Allow DeepSeekV3 routing in CPUExpertsMxfp4 (#70836)\n\nSigned-off-by: Stefana Raileanu <stefana.raileanu@intel.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "d65133c04130ab88a22e89e38a177fc4f77c386d",
+      "comment": "get_worker_rank_suffix 在原有 dp/pp/tp/dcp/ep 后缀中插入 pcp rank，得到形如 dp0_pp0_tp0_pcp0_dcp0_ep0_rank0 的名称，并同步更新 profiling 文档。该函数被 torch profiler/proton 输出命名消费，属于共享 distributed 工具的行为变更；不改变任何函数签名，但 NPU 场景下若启用 PCP，profiler 文件名会变化。",
+      "tags": [
+        "bugfix",
+        "distributed",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "vllm/distributed/utils.py 的 get_worker_rank_suffix 输出新增 pcp 段，影响 vllm-ascend 在 PCP 并行配置下的 profiler 文件命名；不涉及 GroupCoordinator 或 DeviceCommunicatorBase 接口。",
+        "testing": "若 vllm-ascend 存在对 profiler 文件名/rank suffix 格式的断言需同步；否则无强制测试改动。",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix] Include PCP rank in profiler worker names (#70837)\n\nSigned-off-by: leolee <yihao.li@huawei.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "deep_analysis": {
+        "ascend_affected_confirmed": false,
+        "affected_interfaces": [],
+        "adaptation_effort": "low",
+        "adaptation_guide": "",
+        "risk": ""
+      }
+    },
+    {
+      "sha": "6d2e073c8e28e9b76ac96ed38405e408fefb1524",
+      "comment": "修复 lightning attention prefill 中 history 状态首次衰减缺失的问题：_fwd_none_diag_kernel 的 q_decay 指数从 off_c*CBLOCK+c_array 改为 off_c*CBLOCK+c_array+1，使进入块的历史状态在每个 token 上正确衰减一次。新增覆盖不同 seq_len 与 with_history 的 closed-form 参考测试。属于 Triton kernel 与模型层实现的修复，NPU 不走该 Triton 路径。",
+      "tags": [
+        "bugfix",
+        "attention",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix] Apply the missing prefill decay step in lightning attention (#61735)\n\nSigned-off-by: maithilijoshi20 <maithilij2003@gmail.com>\nSigned-off-by: maithilijoshi20 <97733343+maithilijoshi20@users.noreply.github.com>"
+    },
+    {
+      "sha": "cce6e6b3fb39097fdb44c5c47fcd32d428ff7bb0",
+      "comment": "为 MoE 专家引入独立的 LoRA slot rank：LoRAConfig 新增 max_expert_lora_rank（默认 None 即 max_lora_rank，需 ≤ max_lora_rank 且 fully_sharded 时需被 MoE TP size 整除），compile_factors 对该字段做条件忽略；FusedMoEWithLoRA 将 _verify_ep_fs 扩展为 _verify_lora_config，计算 expert_lora_slot_rank 并用于 w13_a/b、w2_a/b 的 workspace 形状；LoRAModelManager 在加载 adapter 时检查专家权重 rank 不超过 slot rank，并让 dummy warmup rank 兼容 expert slot rank。该逻辑位于 vllm/lora/layers/fused_moe.py 与 vllm/config/lora.py，属于共享 MoE LoRA 路径，任何复用 upstream FusedMoEWithLoRA 的平台都会受影响。",
+      "tags": [
+        "feature",
+        "lora",
+        "config",
+        "moe",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": true,
+        "functionality": "LoRAConfig 新增 max_expert_lora_rank 字段并参与 compile_factors；FusedMoEWithLoRA._verify_lora_config 使用 expert_lora_slot_rank 分配 MoE LoRA workspace，LoRAModelManager 校验 adapter 专家 rank。若 vllm-ascend 复用 upstream FusedMoEWithLoRA/LoRAModelManager 与 --enable-lora，需确认 NPU MoE 的 rank 分片与 max_expert_lora_rank 校验兼容，尤其在 fully_sharded_loras 与 expert parallel 组合下。",
+        "testing": "需覆盖 NPU 上 MoE LoRA 的 slot rank 接受/拒绝路径及 fully_sharded 整除校验。",
+        "needs_test_update": true,
+        "suggested_test_areas": [
+          "tests/lora (MoE LoRA expert slot rank)",
+          "tests/e2e LoRA MoE on NPU",
+          "vllm_ascend/lora 相关单测"
+        ]
+      },
+      "message": "[LoRA] Support a separate slot rank for MoE experts (#70286)\n\nSigned-off-by: RichealYoung <609881247@qq.com>\nCo-authored-by: OpenAI Codex <noreply@openai.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "deep_analysis": {
+        "ascend_affected_confirmed": true,
+        "affected_interfaces": [
+          "vllm.lora.layers.fused_moe.FusedMoEWithLoRA (base class of vllm_ascend.lora.fused_moe.AscendFusedMoEWithLoRA / AscendFusedMoE3DWithLoRA); renamed _verify_ep_fs->_verify_lora_config, new expert_lora_slot_rank attribute, and all w13/w2 LoRA buffers now sized from expert_lora_slot_rank",
+          "vllm.lora.model_manager.LoRAModelManager: get_dummy_lora_warmup_rank now clamps to max_expert_lora_rank and _create_merged_loras_inplace adds adapter-rank admission using module.expert_lora_slot_rank (inherited by Ascend wrappers)",
+          "vllm.config.lora.LoRAConfig.max_expert_lora_rank + compile_factors (new user-visible field, validation max_expert_lora_rank <= max_lora_rank)",
+          "vllm.engine.arg_utils.EngineArgs --max-expert-lora-rank (new CLI surface)",
+          "vllm_ascend.lora.punica_npu.PunicaWrapperNPU.__init__ kernel-backend selection (currently keyed only on max_lora_rank) and PunicaWrapperNPU.add_lora_fused_moe (derives rank from lora_a_stacked[0].shape[-2] and calls self.bgmv_shrink/self.bgmv_expand_slice)",
+          "vllm_ascend.lora.fused_moe.AscendFusedMoEWithLoRA.__init__ (skips upstream __init__), _build_lora_context, set_mapping, moe_lora_apply_w13/moe_lora_apply_w2",
+          "vllm_ascend.lora.utils.refresh_all_lora_classes (registers Ascend MoE wrappers; class-name shim must keep working with the upstream isinstance checks)",
+          "AscendC kernels csrc/kernels/bgmv_expand.cpp::BGMVExpand::Compute (only implements ranks 8/16/32/64) and csrc/torch_binding.cpp::bgmv_expand (lora_rank = x.size(1)); sgmv_expand.cpp has the same rank limitation"
+        ],
+        "adaptation_effort": "medium",
+        "adaptation_guide": "Default behavior (max_expert_lora_rank=None) is compile-time compatible because AscendFusedMoEWithLoRA/AscendFusedMoE3DWithLoRA inherit create_lora_weights/_create_lora_a_weights/_create_lora_b_weights, so expert_lora_slot_rank is set by the inherited _verify_lora_config and the inherited model_manager admission/dummy-rank logic works. The real gap is rank support on the Ascend MoE apply path. 1) vllm_ascend/lora/punica_npu.py: PunicaWrapperNPU.__init__ chooses AscendC bgmv/sgmv kernels when max_lora_rank < 128 and hardware supports LORA_CUSTOM_OPS, but add_lora_fused_moe runs bgmv_shrink/bgmv_expand_slice with the per-tensor expert slot rank (lora_a_stacked[0].shape[-2]); csrc/kernels/bgmv_expand.cpp::BGMVExpand::Compute only computes for maxLoRARank in {8,16,32,64} and silently produces no delta for any other rank (e.g. the documented --max-expert-lora-rank 4). Fix by keeping a rank-agnostic op set (vllm.lora.ops.torch_ops bgmv_shrink/bgmv_expand_slice) and choosing it inside add_lora_fused_moe when the expert rank is outside {8,16,32,64}, or extend BGMVExpand (and sgmv_expand if routed) with a generic reduce path. Preserve the current global max_lora_rank>=128 torch-op fallback. 2) Add a stopgap validation (NPUPlatform.check_and_update_config/apply_config_platform_defaults or the LoRA config handling path) to reject unsupported max_expert_lora_rank values if the kernel fallback is not implemented, so misconfiguration fails loudly instead of silently dropping the MoE LoRA delta. 3) In vllm_ascend/lora/fused_moe.py, make AscendFusedMoEWithLoRA robust to skipping upstream __init__: explicitly initialize/assert expert_lora_slot_rank in __init__/set_mapping if any path can read it before create_lora_weights, and verify _build_lora_context/moe_lora_apply_w13/w2 use the inherited buffers unchanged. 4) Tests: tests/ut/lora/test_lora.py (inherited create_lora_weights with LoRAConfig(max_lora_rank=16, max_expert_lora_rank=4), assert w13_lora_a_stacked/w2_lora_b_stacked rank dim and expert_lora_slot_rank, plus oversized-adapter rejection), tests/ut/lora/test_punica_npu.py (add_lora_fused_moe numeric correctness for ranks 4/12 and fully_sharded divided ranks), and tests/e2e/pull_request/two_card/lora/test_qwen3moe_lora.py (TP and EP runs with max_expert_lora_rank < max_lora_rank). 5) Docs: docs/source/user_guide/feature_guide/lora.md must add --max-expert-lora-rank, state it only sizes routed MoE experts (dense/attention still use max_lora_rank), <= max_lora_rank, divisible by MoE TP under --fully-sharded-loras, and document the Ascend supported-rank constraint until the kernel/fallback work lands. 6) Verify compile_factors/hash changes from the new field correctly invalidate ACL graph/compile caches (no explicit code change expected).",
+        "risk": "Medium. With max_expert_lora_rank=None nothing changes, but enabling the feature with an expert rank outside {8,16,32,64} silently produces incorrect MoE LoRA output on Atlas A2/A3 because BGMVExpand::Compute has no branch for those ranks; this is a correctness bug that is hard to notice (results just lack the adapter delta). The issue applies to both unquantized and W8A8 quantized MoE and to AllGather/AlltoAll paths since all use add_lora_fused_moe. fully_sharded_loras divides the expert rank by MoE TP, potentially producing ranks outside the supported set even when max_expert_lora_rank is supported. Additional risk: AscendFusedMoEWithLoRA skipping upstream __init__ relies on create_lora_weights to set expert_lora_slot_rank/max_loras/fully_sharded, so any future reordering or new upstream init-time read would AttributeError; the class-name shim and isinstance checks in model_manager must stay aligned with upstream. Performance risk if forcing torch ops for dense layers as a blanket fallback; prefer per-call MoE fallback or kernel extension. Needs targeted unit/e2e coverage to avoid silent regressions."
+      }
+    },
+    {
+      "sha": "217c2e30eac02c272966b9606c5f3368fd4d08a2",
+      "comment": "为 DeepSeek DSA/稀疏 MLA 增加 ShardQ 的 fuse_sp 模式：AttentionConfig 新增 sparse_mla_shard_q_mode（default/fuse_sp）；DeepseekV32Attention 在 use_sp_shardq 时对 Q 投影使用 disable_tp、保留序列分片的 hidden_states，gather 紧凑 KV/indexer K 后在每个 rank 上复用 fused_norm_rope/cache writer，仅对 attention 输出做 Ulysses 交换；ShardQMetadata/ShardQSplit 增加 sequence_parallel 标记，build_shardq_split 根据 CUDA graph 捕获尺寸与 DP padding 判断是否可用；fused_norm_rope kernel 增加 q_num_tokens 以只处理本地 Q 行而不影响全量 cache 写入。属于 CUDA DeepSeek V3.2/DSA 路径优化。",
+      "tags": [
+        "performance",
+        "attention",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][DSA] Keep ShardQ projections sequence-sharded under SP (#66041)\n\nSigned-off-by: QiuChunshuo <chunshuoq@gmail.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "4caaff702b65bc8f72f69279f1a2a640143f5cd3",
+      "comment": "将 Worker.__init__ 中的 Triton 可用性硬检查抽成 _validate_triton 方法，使 Worker 子类（含 OOT worker）可以覆盖该校验。对 upstream GPU Worker 行为不变，但为 NPUWorker 等平台 worker 提供了在初始化阶段定制/跳过 Triton 检查的稳定覆盖点，属于 worker 初始化接口的 additive 变更。",
+      "tags": [
+        "refactor",
+        "worker",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": true,
+        "functionality": "vllm/v1/worker/gpu_worker.py 的 Worker.__init__ 改为调用可覆盖的 _validate_triton；NPUWorker 可覆盖该方法以适配 Ascend 环境（无 Triton 或不同 Triton 版本）。签名与默认语义不变，属于新增 hook。",
+        "testing": "需确认 NPUWorker 初始化路径在覆盖 _validate_triton 后行为正确；无需修改现有测试。",
+        "needs_test_update": false,
+        "suggested_test_areas": [
+          "tests/worker (NPUWorker 初始化/Triton 校验)"
+        ]
+      },
+      "message": "[Refactor] Allow worker subclasses to override Triton validation (#68320)\n\nSigned-off-by: Ronald1995 <ronaldautomobile@163.com>",
+      "deep_analysis": {
+        "ascend_affected_confirmed": true,
+        "affected_interfaces": [
+          "vllm/v1/worker/gpu_worker.py::Worker._validate_triton (new overridable hook, called from Worker.__init__)",
+          "vllm_ascend/worker/worker.py::NPUWorker (subclasses GPUWorker.Worker and wraps super().__init__ in allow_v2_model_runner_without_triton)",
+          "vllm_ascend/worker/worker.py::allow_v2_model_runner_without_triton (temporary gpu_worker.HAS_TRITON mutation workaround)",
+          "vllm_ascend/_310p/worker_310p.py::NPUWorker310 (inherits NPUWorker.__init__; 310P runs MRV2 without Triton)",
+          "vllm_ascend/xlite/xlite_worker.py::XliteWorker (inherits NPUWorker.__init__)"
+        ],
+        "adaptation_effort": "low",
+        "adaptation_guide": "Add a `_validate_triton` override on `NPUWorker` in `vllm_ascend/worker/worker.py` so Ascend no longer needs to mutate upstream module state. Scope it so it only relaxes the check where the Ascend runner genuinely does not require Triton (notably the 310P/compat path used by `NPUWorker310`); otherwise call `super()._validate_triton()` so a truly missing Triton on Triton-dependent runners still fails. Then remove/replace the `allow_v2_model_runner_without_triton()` context manager and the `with allow_v2_model_runner_without_triton(): super().__init__(...)` block in `NPUWorker.__init__`. Because vllm-ascend supports multiple upstream vLLM versions, keep a compatibility fallback (or version/`hasattr(GPUWorker, '_validate_triton')` gate) for pins whose `Worker.__init__` still performs the inline hard check; only drop the workaround once all supported pins contain PR #68320. `NPUWorker310` and `XliteWorker` inherit the override automatically, but verify both construction paths in tests.",
+        "risk": "Low. The change is additive upstream and currently harmless because the existing `HAS_TRITON` mutation workaround still makes the base check pass. Main risks are: (1) removing the workaround before all supported vLLM pins expose `_validate_triton`, which would reintroduce the ValueError on no-Triton 310P; (2) making the override an unconditional no-op and masking a genuine missing-Triton condition on Ascend runner paths that do require Triton. Guarding with a version check and scoping the relaxation to the no-Triton 310P path mitigates both."
+      }
+    },
+    {
+      "sha": "55298a8a22e668e34839c4137c4b18b4fd75d4e6",
+      "comment": "为 Qwen4Exp 的超连接（HyperConnection）up-projection + sigmoid gate + 4-stream mean 增加小 M 的 CuTe-DSL 融合 kernel，并按 token 数与 SM 能力在 hc_up_gate_mix_small_m、hc_up_gate_mix_tcgen05、hc_up_gate_mix_triton 和普通 F.linear+hc_gate_mix 之间分派；将原 hc_up_gate_mix 拆分为 tcgen05/triton 两个实现并泛化 shape/dtype 支持。仅针对 NVIDIA Qwen4Exp 模型路径。",
+      "tags": [
+        "performance",
+        "models",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][Qwen4Exp] Fuse small-M HC up-projection and gate mix in CuTe-DSL (#70750)\n\nSigned-off-by: Thien Tran <gau.nernst@yahoo.com.sg>\nCo-authored-by: Yaoyao Ding <yaoyaod@nvidia.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "926791a3fec9371f7cf7b3c3858ceff576a81128",
+      "message": "[CI][ROCm] Fix mypy in Muse Spark Ulysses tests (#70963)\n\nSigned-off-by: QiuChunshuo <chunshuoq@gmail.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "bugfix",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "811325430da023b4b18761a04c99ad9f9353db7f",
+      "message": "[Rust Frontend] Support /health_generate (#70361)\n\nSigned-off-by: Bugen Zhao <i@bugenzhao.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "feature",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "b11d81e1eb9dfbba23b3a0a8a5e4473b5e4e6677",
+      "comment": "让 weight cache/preload daemon 支持 DP 共享的 pinned Qwen4Exp PLE 表：Collect_shared_host_entries 通过 shared_host_file 属性复制 backing FD 并复用为非 memfd 的 StorageRecord，daemon materialize 时跳过这些存储并注入共享 FD 记录；WeightCacheKey 新增 engram_dp_shared_memory 字段；DPSharedEngramStorage.share_shm_file 返回并保留 backing file，Qwen4Exp 共享 host embedding 通过 set_weight_attrs 携带 shared_host_file。文档说明 DP-shared 仅在 CUDA 支持。",
+      "tags": [
+        "feature",
+        "model-loader",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Fast Start] Support DP-shared pinned Qwen4Exp PLE tables in preload daemon (#70786)\n\nSigned-off-by: Isotr0py <Isotr0py@outlook.com>\nCo-authored-by: Antigravity <noreply@google.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "f7a0cc37c283d5107630043d99f2b43374e3df5f",
+      "comment": "降低 Humming MoE 专家逐层 host 开销：在 init_humming_moe 时预计算 buffer layout（gate_up/intermediate/hidden 维度、是否 indexed、量化输入 packed 宽度、dtype 映射），process_input 对无需处理的输入提前返回 None scales，get_buffer_metas 改用缓存属性并去掉重复的 dtype/维度推导与局部 import，改用模块级 _hm 引用避免热路径 lazy import 失败查找。属于 Humming 后端专属优化，不改变 MoE 对外接口。",
+      "tags": [
+        "performance",
+        "moe",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][MoE] Cut per-layer host overhead in Humming MoE experts (#69504)\n\nSigned-off-by: Abhay Khot <130841999+Abhayrkhot@users.noreply.github.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "16fef5a2524a3c5fe644db0e301d0c64b5723c64",
+      "comment": "为 ROCm Muse Spark 增加 Ulysses 序列并行 prefill：新增 ulysses_sp 模块（full/output_only 模式、FP8 QKV/O 权重复制、两段 FP8 all-to-all、MXFP4 行 gather、prefill 专家预热），新增 ops/fp8_a2a 打包量化，扩展 TokenShard 为 UlyssesShard，MoE 支持预计算路由与预量化 MXFP4 行，attention 支持 Ulysses 前向与权重重载 in-place refill。仅 gfx950+AITER 路径，附带大量 ROCm 测试与文档。",
+      "tags": [
+        "feature",
+        "rocm",
+        "models",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[ROCm][Muse Spark] Ulysses sequence parallelism for TEP prefill (#67380)\n\nSigned-off-by: Matthew Wong <Matthew.Wong2@amd.com>\nSigned-off-by: Fangzhou Ai <31551580+Fangzhou-Ai@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 (1M context) <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>\nCo-authored-by: Fangzhou Ai <31551580+Fangzhou-Ai@users.noreply.github.com>"
+    },
+    {
+      "sha": "88f5ab73cda8a96c1924941dbf430b6375746a9a",
+      "message": "[Rust Frontend] Support per-request stream_interval over gRPC (#70662)\n\nSigned-off-by: Pablo Fernandez <pablo@pablofernandez.tech>\nCo-authored-by: OpenAI Codex <noreply@openai.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "feature",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "d498994147b9239a756ceb6c2b506337c7f75e5a",
+      "comment": "修复 DeepSeek V3.2 tokenizer 编码器不遵守 add_generation_prompt/continue_final_message 的问题：user 模板不再内嵌 <｜Assistant｜>，改为在 add_generation_prompt 时显式追加并据 thinking_mode 打开 think；assistant 最后一条消息在 continue_final_message 时使用不带 EOS 的模板并保留 reasoning 的 <think> 开头；encode_messages 增加参数校验与逐消息传递，tokenizers/deepseek_v32.py 从 kwargs 读取并传入。属于通用 tokenizer/chat template 行为修复。",
+      "tags": [
+        "bugfix",
+        "tokenizer",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][Tokenizer] Honor generation controls in DeepSeek V3.2 (#64493)\n\nSigned-off-by: Alex <alex.tech.lab@outlook.com>\nCo-authored-by: Chauncey <chaunceyjiang@gmail.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "d7298a02ac8be6fe6d96d98e400826b793c4e6b3",
+      "comment": "移除内部 peer_cache load format：LoadFormats/映射表中删除 peer_cache 与 PeerModelLoader 注册，改为 SeedConfig.seed_weights 标志 + load_peer_model 函数，由 WeightCacheDaemon 在 d2d.seeds_weights 时直接调用；preload CLI 不再对配置做 peer_cache replace，改为在 SeedConfig 中传递 seed_weights。属于 preload/weight-cache 内部重构，保持原有 seed 行为。",
+      "tags": [
+        "refactor",
+        "model-loader",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Preload][Refactor] Remove internal peer_cache load format in favor of load_peer_model (#70534)\n\nSigned-off-by: Isotr0py <Isotr0py@outlook.com>\nCo-authored-by: Antigravity <noreply@google.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "e8cd1fc5d121f8f54835ffff84cc810a6eca6adb",
+      "message": "[Rust Frontend] Return weight-version spans over gRPC (#70674)\n\nSigned-off-by: Pablo Fernandez <pablo@pablofernandez.tech>\nCo-authored-by: OpenAI Codex <noreply@openai.com>\nCo-authored-by: aoshen02 <aoshen@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "0a74f54669b0ac9f305e8329ea5fc1f26bc150d3",
+      "message": "[XPU][CI] Reenable two cases in test_derender_parity for Intel CI (#70756)\n\nSigned-off-by: RyanMa29 <ziyang.ma@intel.com>\nSigned-off-by: Ziyang Ma <ziyang.ma@intel.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "909ca34bee4164351622d4c48eedd9d245a286e1",
+      "message": "[XPU] Add tests for DCP and cache op (#64847)\n\nSigned-off-by: Yan Ma <yan.ma@intel.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "feature",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "0f39e9446c870c31d8c7685fc482188535ea80fd",
+      "comment": "为 ROCm AITER 增加启动期未调优 GEMM shape 汇总：_AiterUntunedGemmShapes 作为 logging.Filter 挂到 aiter logger，解析“not found tuned config”日志，按配置文件名聚合去掉 M 的 (N,K) 形状，并在 Worker 完成 warmup 后通过 rocm_aiter_ops.log_untuned_gemm_shapes 输出一次 warning。仅影响 ROCm + AITER 路径，不改变计算逻辑。",
+      "tags": [
+        "feature",
+        "rocm",
+        "worker",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[ROCm][Misc] Report AITER untuned GEMM shapes once at startup (#70551)\n\nSigned-off-by: Andreas Karatzas <akaratza@amd.com>\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "9eb94ef3d87a33f7acc16c7de1d7b745d72d6d78",
+      "comment": "LoRA 反向修复：把『已包装模块的别名重连』逻辑从 target_modules/supported_modules 过滤之后前移到过滤之前。原因是别名属性的名字（如 NemotronH 的 latent MoE 中 block 上的 fc1_latent_proj 与 runner 内的 routed_input_transform）与 adapter 可见的规范名不一致，先过滤会把该别名整条跳过，导致通过别名的 forward 静默绕过 LoRA。实现上仍在 LoRAModelManager._create_lora_modules 中维护 wrapped_by_id 索引，仅把 existing_wrapper 重连块移到过滤前，并把 lm_head 特例保留在重连条件里（否则 lm_head 分支不再重连 logits_processor）。测试用参数化覆盖同名与异名别名，并断言别名不进入 manager.modules（避免 activate_adapter 对别名 reset_lora 抹掉规范名的权重）。风险低：逻辑重排但保留了两个不变量（同一 wrapper 实例双向可见、self.modules 只含规范路径）；需注意重连发生在过滤前意味着即使该别名本不满足 target 也要改写模块树，理论上会让未命中的别名也持有 wrapper，这是预期行为（wrapper 只是转发）。",
+      "tags": [
+        "bugfix",
+        "lora",
+        "model-executor",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][LoRA] Rewire module aliases before target filtering so LoRA is applied (#70634)\n\nSigned-off-by: xin.li <xin.li@daocloud.io>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "8cbf54392096bb54c605d75e7ec1f6c3fc21d318",
+      "message": "[CI][Test] Stub _pop_done_transfers in test_moriio_dcp_write (#70934)\n\nSigned-off-by: Thang Nguyen <thangnguyenvn647@gmail.com>\nCo-authored-by: Claude Opus 4.5 <noreply@anthropic.com>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "96f19bfec9bcbb6dcbfdbcfc228ebe4cd231f2cd",
+      "message": "[Rust Frontend] Merge chat_template_kwargs like Python (#70798)\n\nSigned-off-by: Bugen Zhao <i@bugenzhao.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "0a04108d59fd3925d880f5a618c90275ac378bf7",
+      "message": "[Rust Frontend] Share one special-token prompt writer between GLM-5 and DeepSeek (#70796)\n\nSigned-off-by: Bugen Zhao <i@bugenzhao.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "0419364dec065b806a0a3377d44a030c730ea74b",
+      "message": "[Rust Frontend] Resolve tool argument $refs into the property tree (#70797)\n\nSigned-off-by: Bugen Zhao <i@bugenzhao.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "37f7528f91731b1ea3986a05fb48917795def6e9",
+      "comment": "OpenAI 协议层校验加固：ChatCompletionRequest 与 ResponsesRequest 的 prompt_logprobs/top_logprobs 之前只拒绝非 int/float 类型，会放过 True/False（bool 是 int 子类）与 1.5/-0.5 这类非整数值。本 commit 在 ChatCompletionRequest 的既有校验块中加入 bool 拒绝与 float.is_integer() 判断，并在 ResponsesRequest 新增顶层 @field_validator('top_logprobs', mode='before') 抛出带 parameter/value 的 VLLMValidationError，使客户端拿到干净的 400 而非下游断言失败。测试覆盖 Chat 两种字段 × 多个非法值，以及 Responses 的非法/合法（含 2.0 与 None 归一为 0）与默认值。风险低，属于纯 entrypoints 协议校验；需要注意 Chat 侧仍是手工 dict 校验而非 pydantic validator，两者路径不一致但行为已对齐。",
+      "tags": [
+        "bugfix",
+        "entrypoints",
+        "openai-api",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][OpenAI] Validate integer logprobs across Chat and Responses APIs (#70512)\n\nSigned-off-by: QRMM <qianrenmumu@qq.com>"
+    },
+    {
+      "sha": "2dabaa6164f9b8e3eea4d07a7c4004f7b25c9d5f",
+      "comment": "FireRedASR2 性能优化：特征提取器默认 padding 由 max_length 改为 longest（30s 固定窗口改为按批内最长样本），并移除 torch.stack(feats) 让 pad() 直接处理变长 list；相应地模型侧 TensorSchema 从 TensorShape('b','nmb','t') 改为 TensorShape('b','t','nmb', dynamic_dims={'t'})，并在 forward 中若拿到 list 就 nn.utils.rnn.pad_sequence(batch_first=True)。因为 encoder 已对 padding 帧做 mask，压缩到批内最长可省掉大量无效计算；max_length 仍负责截断，语义不变。风险中等偏低：shape 描述与 batching 语义同步改动，若其他调用方（离线 processor、dummy inputs、其他模型复用该 processor）仍假设固定 30s 形状或已 stack 的 3D 张量，需要一并确认；t 轴位置改变（nmb/t 互换）对任何直接按索引构造输入的代码是破坏性的。",
+      "tags": [
+        "performance",
+        "model-executor",
+        "multimodal",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][Model] FireRedASR2: pad audio features to the batch's longest audio instead of 30 s (#69678)\n\nSigned-off-by: Bany Zhao <hongwei7227@gmail.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>\nCo-authored-by: Thien Tran <gau.nernst@yahoo.com.sg>"
+    },
+    {
+      "sha": "cd74992014576156bb3e7c1db24b5bd9ba3976c9",
+      "comment": "Qwen3.5 视频裁剪（EVS）状态初始化修复：Qwen3_5ForConditionalGeneration / Qwen3_5MoeForConditionalGeneration（含 nvidia/amd/xpu 三份实现）以及 InternS2Mobius 不再各自手写 is_multimodal_pruning_enabled 与 video_pruning_rate，统一改为调用父类 Qwen3VLForConditionalGeneration 的 _init_video_pruning(multimodal_config)。修复点是视频裁剪相关属性在 Qwen3.5 上未初始化（或与父类 EVS 逻辑不一致）导致裁剪路径读取缺失属性。改动纯模型侧属性赋值，风险低；后续新增 Qwen3.5 变体应复用同一 helper 以免再次漂移。",
+      "tags": [
+        "bugfix",
+        "model-executor",
+        "multimodal",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][Model] Initialize video pruning state for Qwen3.5 (#70784)\n\nSigned-off-by: NickLucche <nicolo.lucchesi@mistral.ai>"
+    },
+    {
+      "sha": "0e38b49a3e01e157ed6dd7baf9c04fce3534294c",
+      "comment": "纯文档修复：调整 SimpleCPUOffloadWorker.get_finished docstring 的 Returns 段落缩进，消除 griffe 的缩进告警。无代码语义变化。",
+      "tags": [
+        "docs",
+        "kv-connector",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Docs] Fix griffe indentation warning in SimpleCPUOffloadWorker docstring (#70925)\n\nSigned-off-by: Harry Mellor <19981378+hmellor@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>"
+    },
+    {
+      "sha": "fa751295eef1d9c7c399dd3c1e4c0c47dfc3f795",
+      "comment": "Cohere EAGLE draft 模型归一化层选择修复：CohereEagleModel 之前硬编码 LayerNorm 作为最终 norm，但实际 checkpoint 可能配置为 RMSNorm。改为从 commandr 模块复用 select_norm_impl(self.config) 得到 (norm_cls, norm_eps)，再用 cast(LayerNorm | RMSNorm, ...) 构造，保证 draft hidden states 在进入 logits processor 前使用与目标模型一致的归一化。风险低，仅影响 Cohere EAGLE 投机解码路径；需注意 norm_cls 的构造签名被统一为 param_shape/eps 两个关键字参数，若后续新增 norm 类型需同步。",
+      "tags": [
+        "bugfix",
+        "model-executor",
+        "spec-decode",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][Cohere] Select RMSNorm for EAGLE drafts (#70888)\n\nSigned-off-by: Chandrasekhara Ganesh Jagadeesan <ganesh.jagadeesan@cohere.com>\nSigned-off-by: Ganesh Jagadeesan <ganesh.jagadeesan@cohere.com>\nCo-authored-by: North Code <noreply@cohere.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "deeb0ad9511b2569867c7fa7ee8b6a854ca8d27a",
+      "comment": "MyPy 推进第 9 批：把 tests/ 整目录纳入 mypy 检查，SILENT_GROUPS 收敛为 ['tests']，SEPARATE_GROUPS 清空（tools/pre_commit/mypy.py 删除 109 行目录枚举）。随之对约 90 个测试文件做类型收敛：加 type: ignore[...] 精确标注（method-assign/call-arg/attr-defined/dict-item/list-item/type-abstract 等）、补 assert isinstance/assert is not None 以收窄可选类型、把直接赋值替换为 monkeypatch.setattr（test_mooncake_connector、test_nixl_connector、test_weight_transfer_m2n、test_nixl_symm_mem 等），并把 get_tp_group().device_communicator 访问统一为新增的 tests/utils.py::cuda_communicator()（内部 isinstance(communicator, CudaCommunicator) 断言）。注意 cuda_communicator() 显式断言 CudaCommunicator，属于 CUDA/ROCm 专用测试工具，非 CUDA 平台复用该 helper 会直接失败。整体为测试与工具链改动，无运行时源码行为变化。",
+      "tags": [
+        "chore",
+        "test",
+        "ci",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[MyPy][9/N] Parent rollups and enable `tests/` (#62891)\n\nSigned-off-by: Martin Hickey <martin.hickey@ie.ibm.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>\nCo-authored-by: Harry Mellor <19981378+hmellor@users.noreply.github.com>"
+    },
+    {
+      "sha": "9fe4317d5d3392f0d3a0bb214e571a28aa5a1bcd",
+      "comment": "当日最大的接口面变更：把 KV 传输（send/recv）完成状态从『每步由 get_transfer_results 收集』改为『可在两步之间由 worker 空闲期轮询』，以降低远程 KV 加载/发送完成的发现延迟。要点：(1) KVConnectorBase_V1 新增 supports_transfer_polling 属性（默认 False），Mooncake/MooncakeStore/NIXL/MoRIIO/HF3FS/UMBP/Offloading/SimpleCPUOffload 声明 True，MultiConnector 要求所有子 connector 都支持才为 True；(2) SchedulerOutput 新增 has_pending_kv_transfers，Scheduler 用 _kv_transfer_req_ids 集合跟踪异步 load 中或 blocks 因 send 被持有的请求（schedule/get_finished/update_from_output 处同步增删）；(3) WorkerBase 新增 next_kv_transfer_poll_time()/poll_kv_transfers() 默认 no-op，GPU Worker 实现为委托 model_runner.kv_connector，MultiprocExecutor.WorkerProc.worker_busy_loop 在 dequeue 前用 rpc_mq.spin_until_readable((), poll_time) 空转轮询并 feed watch_dog；(4) ActiveKVConnector 大改：新增 _held_results 双端队列 + taker 序号、_polls_paused/_poll_error/_last_step_time，post_forward 的结果先 hold，输出在其 GPU 工作完成后由 transfer_results_taker() 取走；_POLL_INTERVAL_S=0.4ms、_POLL_ACTIVE_WINDOW_S=1s，仅在 _polls 且 has_pending_kv_transfers 且非暂停时轮询；(5) AsyncOutput 增加 take_kv_transfer_results 回调，在 copy_event.synchronize() 的 finally 中把 hold 的结果合入输出，保证与异步调度输出顺序一致；(6) 把『每步一次的 housekeeping』从 get_transfer_results 移出到 start_load_kv：NIXL 新增 _step_housekeeping（回收过期 send lease + 清理 remote engine），Mooncake 把过期检查改为 sender_loop 上的周期性 task，MoRIIO 把 heartbeat.check_health() 移到 start_load_kv；(7) SimpleCPUOffloadWorker 把 load_event->reqs 映射保存到实例上，metadata 清理后仍可报告完成。风险高：涉及 scheduler/executor/worker/connector 四方契约、跨线程（模型线程 vs 输出收集线程）与结果生命周期，taker 顺序未对齐会导致结果滞留或重复上报；poll 异常被缓存到下一次 post_forward 再抛出，若某 step 不再到来可能长期挂起错误。测试覆盖充分（新增 300+ 行 worker 侧单测、NIXL/Mooncake/MoRIIO/UMBP/MultiConnector 与调度器 pending 语义测试）。",
+      "tags": [
+        "feature",
+        "performance",
+        "kv-connector",
+        "scheduler",
+        "worker",
+        "executor",
+        "high-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": true,
+        "functionality": "命中必然影响路径：vllm/v1/worker/worker_base.py 新增 next_kv_transfer_poll_time()/poll_kv_transfers() 两个方法（默认 None/no-op），vllm/v1/worker/gpu_worker.py 的 Worker 新实现委托 self.model_runner.kv_connector —— NPUWorker 继承自该 Worker，若沿用实现则要求 NPUModelRunner 能提供 kv_connector（GPUModelRunner 继承而来），且执行器循环会开始按 poll_time 调用这两个方法；若 vllm-ascend 自建 worker/executor 主循环，需要同步引入 spin 轮询调用点。Scheduler 侧新增 _kv_transfer_req_ids 与 SchedulerOutput.has_pending_kv_transfers，AscendScheduler 若覆写 _free_request/update_from_output/schedule 需保证该集合被维护（异步 load 加入、完成/释放时 discard），否则 has_pending_kv_transfers 恒 False，轮询路径静默失效（功能正确但性能收益丢失）。KVConnectorBase_V1 新增 supports_transfer_polling 属性（默认 False）为纯增量，vllm-ascend 的 mooncake/p2p 等 connector 不声明即保持原行为；ActiveKVConnector 与 AsyncOutput 构造签名变化（AsyncOutput 新增 take_kv_transfer_results 关键字参数）要求 NPU v1/v2 model runner 构造异步输出时对齐签名。",
+        "testing": "需要在 vllm-ascend 侧验证：NPUWorker 是否正确继承/覆写新增两个钩子（默认 no-op 不报错、且不误触发 NPU 侧无实现的 connector），AscendScheduler 输出的 SchedulerOutput.has_pending_kv_transfers 在 remote prefill/offload 场景下的取值，以及使用 Ascend 自研 KV connector（kv_p2p mooncake / sfa_pd_rd2h / ascend_store / ucm）时 supports_transfer_polling=False 下行为与改动前一致。",
+        "needs_test_update": true,
+        "suggested_test_areas": [
+          "tests/worker/test_npu_worker.py（next_kv_transfer_poll_time / poll_kv_transfers 默认与继承行为）",
+          "tests/core/test_scheduler.py（AscendScheduler 的 _kv_transfer_req_ids 与 has_pending_kv_transfers 传播）",
+          "tests/distributed/kv_transfer/（Ascend connector 的 supports_transfer_polling 与 start_load_kv 每步 housekeeping）"
+        ]
+      },
+      "message": "[KV Connector] Poll for finished KV transfers between steps (#69701)\n\nSigned-off-by: Nick Hill <nickhill123@gmail.com>\nCo-authored-by: Sy03 <1370724210@qq.com>\nCo-authored-by: Yifei Wang <yifei.w@inferact.ai>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "architecture_impact": {
+        "affects_architecture": true,
+        "affected_interfaces": [
+          "vllm/distributed/kv_transfer/kv_connector/v1/base.py"
+        ],
+        "recommend_refresh": true
+      },
+      "deep_analysis": {
+        "ascend_affected_confirmed": true,
+        "affected_interfaces": [
+          "vllm.distributed.kv_transfer.kv_connector.v1.base.KVConnectorBase_V1.supports_transfer_polling (new property; Ascend connectors inherit the False default, while vllm_ascend AscendOffloadingConnector inherits True from upstream OffloadingConnector)",
+          "vllm.v1.worker.worker_base.WorkerBase.next_kv_transfer_poll_time / poll_kv_transfers (new worker hooks invoked unconditionally by WorkerProc.worker_busy_loop; NPUWorker inherits them from vllm.v1.worker.gpu_worker.Worker)",
+          "vllm.v1.worker.gpu.kv_connector.KVConnector.next_poll_time / poll / transfer_results_taker (new methods; vllm_ascend.worker.v2.kv_connector.MambaCopyKVConnector and C8VScaleKVConnector subclass KVConnector but forward only the old lifecycle methods)",
+          "vllm.v1.worker.gpu.kv_connector.ActiveKVConnector (_polls / held-results / transfer_results_taker path; enabled automatically for connectors reporting supports_transfer_polling=True such as AscendOffloadingConnector; host-mirror and PCP wrappers interact with its state)",
+          "vllm.v1.worker.gpu.async_utils.AsyncOutput.take_kv_transfer_results / vllm.v1.worker.gpu.model_runner.GPUModelRunner transfer_results_taker wiring (used by vllm_ascend.worker.v2.model_runner.NPUModelRunner through super().execute_model)",
+          "vllm.v1.core.sched.output.SchedulerOutput.has_pending_kv_transfers (new field; Ascend copied schedulers construct SchedulerOutput without it)",
+          "vllm.v1.core.sched.scheduler.Scheduler._kv_transfer_req_ids and the new bookkeeping in schedule()/update_from_output()/_free_request() (forked schedule bodies in vllm_ascend.core.recompute_scheduler.RecomputeScheduler and vllm_ascend.core.dyntra_lb_scheduler.DyntraLBScheduler do not replicate it)",
+          "vllm.v1.executor.multiproc_executor.WorkerProc.worker_busy_loop (new between-RPC polling loop; NPUWorker must keep model_runner.kv_connector available and wrapper-aware)"
+        ],
+        "adaptation_effort": "low",
+        "adaptation_guide": "1) vllm_ascend/worker/v2/kv_connector.py: add next_poll_time(), poll() and transfer_results_taker() (plus supports_transfer_polling if you want a wrapper-level short-circuit) to MambaCopyKVConnector (line 51) and C8VScaleKVConnector (line 86), forwarding to self._connector. This is required defensively because the wrapper is installed after ActiveKVConnector computes _polls; if the wrapped connector reports supports_transfer_polling=True (currently AscendOffloadingConnector, and any future AscendStore/Mooncake opt-in), the inner post_forward holds results and returns an empty KVConnectorOutput while wrapper.transfer_results_taker() returns None, so finished_sending/finished_recving/kv_connector_worker_meta are not attached to the async output (delayed until a no_forward step, or lost). HostMirrorConnector already delegates via __getattr__, and PCPHiSparseConnector copies ActiveKVConnector.__dict__, so verify these still delegate and add explicit methods only if __getattr__ is removed.\n\n2) vllm_ascend/core/recompute_scheduler.py and vllm_ascend/core/dyntra_lb_scheduler.py: their forked schedule() bodies (RecomputeSchedulerOutput construction ~line 1015; DyntraLB SchedulerOutput kwargs ~line 1195-1216) must pass has_pending_kv_transfers=bool(self._kv_transfer_req_ids). Also add self._kv_transfer_req_ids.add(request.request_id) next to each request.status = RequestStatus.WAITING_FOR_REMOTE_KVS site (recompute ~line 845, dyntra ~line 1034) and rely on inherited _free_request/update_from_output discards (both call super). Without this, Ascend PD/recompute scheduling never enables between-step polling even when the connector opts in; the in-step taker path still works, so this is a lost optimization rather than a hang for current connectors.\n\n3) Audit vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/native/offloading_connector.py: AscendOffloadingConnector inherits supports_transfer_polling=True from upstream OffloadingConnector, so the new polling path is already active on NPU when using the native offloading connector. Confirm AscendOffloadingConnectorWorker (which inherits get_finished/build_connector_worker_meta/get_block_ids_with_load_errors from OffloadingConnectorWorker) does not depend on current-step _connector_metadata (upstream removed the get_finished metadata assert) and add an NPU test covering polling with async scheduling and idle gaps. If you want parity for AscendStore/Mooncake/UCM/SFA, implement supports_transfer_polling=True and refactor get_transfer_results in vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py (line ~741), mooncake_connector.py (line ~1706), kv_pool/ascend_store/ascend_store_connector.py (line ~556), sfa_pd_rd2h/connector.py and ucm_connector/connector.py so they can be called with an empty finished_req_ids set and no bound metadata (drain completion sets instead of reading per-step metadata), and return worker metadata together with the completions as upstream now does.\n\n4) vllm_ascend/worker/worker.py and variants (NPUWorker310, XliteWorker): NPUWorker inherits next_kv_transfer_poll_time/poll_kv_transfers, so verify every model_runner produced by _make_model_runner (including MM encoder-only and 310P/Xlite V2 runners) exposes kv_connector before the busy loop starts; no override is normally needed, but adding a guarded override that returns None when the runner/connector is absent makes the hot loop robust. Also ensure the new poll runs on the NPU current stream/thread (poll() uses torch.inference_mode and is invoked on the model/worker thread) and does not conflict with ACL graph capture or the NPU offload engine.",
+        "risk": "Medium. Default behavior is safe: Ascend Mooncake/AscendStore/UCM/SFA connectors inherit supports_transfer_polling=False and the new WorkerBase hooks are no-ops, so no crash is expected on the common PD paths. The main hazard is the copied-scheduler and wrapper drift: AscendOffloadingConnector already opts into polling, and the C8VScaleKVConnector/MambaCopyKVConnector wrappers would swallow transfer_results_taker/next_poll_time if a wrapped connector ever opts in, causing finished transfer results to be held and not reported promptly (requests stuck in WAITING_FOR_REMOTE_KVS or delayed block frees). The Ascend forked schedulers also silently disable the new polling (no has_pending_kv_transfers), losing the latency benefit. Validate with PD disaggregation + native KV offloading, Mamba-hybrid + AscendStore, HiSparse/PCP host-mirror, and async scheduling, since the new polling loop runs between RPCs and exercises connector methods without a current step's metadata."
+      }
+    },
+    {
+      "sha": "56a7bf43c4adbd9d893ed7a311620f09f09539ca",
+      "comment": "BatchInvariant 性能修复：VllmConfig._uses_breakable_cudagraph_for_batch_invariance 之前用 model.quantization is not None 一刀切排除量化模型，导致 gpt-oss 这类只量化 MoE 专家、dense Linear 仍为 bf16 的模型无法使用 breakable CUDA graphs。现在改为 quant 白名单 (None, 'gpt_oss_mxfp4')，并额外读取 quantization_config（dict 或对象）中的 linear/targets：只要在线量化命中了 Linear（linear 非空或 targets 非空）就仍排除，moe-only 配置则放行，理由是未被量化的 qkv/o/gate_up/down tile 仍需在 capture 时查 tuned 配置、lm_head 在 compiled forward 之外。风险低：判断前置已有 current_platform.is_cuda() 与 dtype==bf16 门槛，非 CUDA 平台在该分支之前即返回 False；测试对 eager/fp8/mxfp4/gpt_oss_mxfp4/qcfg-* 六种情形做了参数化覆盖。",
+      "tags": [
+        "performance",
+        "config",
+        "cudagraph",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][BatchInvariant] Use breakable CUDA graphs for MXFP4 models (#68467)\n\nSigned-off-by: Imthomp <it238@byu.edu>\nCo-authored-by: Flora Feng <4florafeng@gmail.com>"
+    },
+    {
+      "sha": "c63ee4376ab5e588a1d2272053f85b50435e0c69",
+      "comment": "DeepSeek-V4.1 specialized-decode 路由专家 GEMM 的 Ruby(sm107) 适配：新增 _rubin_target() 通过 BaseDSL._get_dsl().get_arch_enum().is_family_of(Arch.sm_107) 判断编译目标，Rubin 上改用 tcgen05.SM107BlockScaledMmaMXF8F6F4Op（K=64 的 m128x8x64，kind::mxf8f6f4），而非 Blackwell 的 sm100_utils.make_blockscaled_trivial_tiled_mma。配套修正：scale factor 的 TMEM 列预算改按 cta_k//32 计算（与每 stage 的 shared 布局一致，K=64 指令下 SFA/SFB 仍按 K=32 记账），并加编译期断言 find_tmem_tensor_col_offset(tCtSFA/tCtSFB) 不越界，避免 A/B scale 在 tensor memory 中重叠；mxf8f6f4 的『解包成 1 byte/elem』标志在 Rubin 上置 False（Rubin 的 MMA 直接读 packed E2M1），shared memory 的 A 占用因此减半，可与另一 CTA 共占 SM。风险集中在 NVIDIA CuTe DSL 侧：仅 sm107a 目标生成不同指令、须保证结果与 TRT-LLM-gen tactic 位级一致；代码对 B 的 128B swizzle 与 SFB 的 128x4 atom 布局做了显式假设并写入注释。与 Ascend 无关。",
+      "tags": [
+        "bugfix",
+        "performance",
+        "kernel",
+        "model-executor",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][DeepSeek-V4.1] Use Rubin's K=64 block-scaled MMA in specialized-decode routed-expert GEMMs (#70867)\n\nSigned-off-by: John Calderon <jcalderon@nvidia.com>"
+    },
+    {
+      "sha": "1f9a1e4cbcac9c744f2e9bb20151172d4ccb56e2",
+      "comment": "Qwen3-VL 视频占位符与 Transformers 版本适配修复：Qwen3VLMultiModalProcessor 把原来的静态方法 _expands_only_video_token(hf_processor)（运行期比对 ProcessorMixin.replace_video_token 是否被覆写）替换为按 transformers.__version__ 判断的类属性 _expands_only_video_token（< 5.25 为 True），同时在 _get_prompt_updates 中先尝试『整段 <|vision_start|><|video_pad|><|vision_end|>』再回退『裸 video token』（旧逻辑只选其一）；Cosmos3Edge 显式置 False，LFM3-VL 新增 Lfm3VlMultiModalProcessor 置 True 并在 lfm3_vl processor 上恢复 ProcessorMixin.get_text_with_replacements，LFM3-Omni 改为继承 Lfm3VlMultiModalProcessor。另一处大改动是 Transformers 后端 MultiModalProcessingInfo 新增 _template_placeholders：用 chat template 渲染单条 modality 内容并配合 get_text_with_replacements 推断『模板写出的占位文本』与『HF processor 替换的目标片段』，_get_placeholder_text/_get_prompt_target/_trim_to_wrapper 由此替代原先硬编码 token/start/end 拼接（解决 HunYuanVL 需要包裹标记、模板把媒体前置等情形），dummy text 与 PromptReplacement 目标都改为以模板为准，并在 Processor 侧同时注册模板目标与裸 token 两个 PromptReplacement 兜底。风险中等：占位符探测依赖 apply_chat_template 与 offsets 结构，异常时静默回退（返回 None）可能导致 dummy 文本与原行为不一致；_expands_only_video_token 由静态方法变为类属性，任何覆写该方法签名的 OOT 子类会失效。",
+      "tags": [
+        "bugfix",
+        "multimodal",
+        "model-executor",
+        "tokenizer",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix] Qwen3-VL video: replace the placeholder transformers replaces (huggingface/transformers#51229) (#70521)\n\nSigned-off-by: ydshieh <ydshieh@users.noreply.github.com>\nSigned-off-by: Harry Mellor <19981378+hmellor@users.noreply.github.com>\nCo-authored-by: ydshieh <ydshieh@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Harry Mellor <19981378+hmellor@users.noreply.github.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "867d79083317f73c716a925db80392f2e6b37996",
+      "comment": "Transformers 后端多模态编码接口升级：为 Transformers >= 5.25 新增的扁平 get_<modality>_embeddings（返回所有 item 拼好的一个 tensor，而不是每 item 一条）做兼容。改动包括：(1) _get_modality_embeddings(modality) 用 getattr_iter 依次尝试 get_*_embeddings / get_*_features，audio 与 vision 路径统一走它；(2) _split_embeddings 接受 list[Tensor] 并先 cat，兼容两种返回形态；(3) 图像/视频改为按 num_image_tokens/num_video_tokens 切分（不再用 num_*_patches 作为 token 数），并在 _get_hf_mm_inputs 中为 image/video 新增 _count_embed_tokens 计算的 num_image_tokens/num_video_tokens 字段（batched + keep_on_cpu），在 mm_fields 中注册；(4) _process_image_input/_process_video_input 显式 pop 掉 num_image_patches/num_video_patches 后再 pop num_*_tokens（无默认值，缺失会 KeyError，依赖上一步保证写入）；(5) own_keys 加入 num_image_tokens 以免被当作子 processor 产生的键处理。风险中等：num_*_tokens 是新的必填内部字段，任何绕过 _get_hf_mm_inputs 构造 mm_kwargs 的路径（例如自定义 processor 或 encoder cache 复用）都必须提供，否则 vision 分支 KeyError。",
+      "tags": [
+        "feature",
+        "multimodal",
+        "model-executor",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Transformers backend] Use the flat `get_*_embeddings` when models have them (#69934)\n\nSigned-off-by: IlyasMoutawwakil <moutawwakil.ilyas.tsi@gmail.com>\nSigned-off-by: Harry Mellor <19981378+hmellor@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Harry Mellor <19981378+hmellor@users.noreply.github.com>"
+    },
+    {
+      "sha": "2cbf899168b177029dcb24d77e560d9f281546fc",
+      "comment": "UMBP embedded runtime 的 DRAM 水位校验修正：原逻辑只在用户同时显式给出 low/high 时检查 low > high，且未考虑 MORI 自身的默认值，导致 localStorage 水位配置（如只设 dram_high_watermark=0.6 而 MORI 默认 low=0.7）会让 MORI 永不驱逐。现在在 _resolve_embedded_options 中把判断收紧为 low >= high 即报错（low 必须严格低于 high），并在 _configure_dram 应用完 options 后基于实际生效的 dram.low_watermark/high_watermark 再断言一次，覆盖『用户只设置一侧 + MORI 默认另一侧』的情形。测试更新了错误消息匹配并新增『只设 high 低于 MORI 默认 low 被拒绝』的用例。风险低，属于配置期硬失败，早失败优于运行期容量不回收。",
+      "tags": [
+        "bugfix",
+        "kv-connector",
+        "config",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][UMBP] Reject DRAM watermarks that keep MORI from evicting (#64676)\n\nSigned-off-by: Andreas Karatzas <akaratza@amd.com>\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "b85d606581752593d1740d40b392f13ba8ac8e6e",
+      "comment": "Inkling2 支持 batch-sharded sampling：模型新增 compute_logits_local(hidden_states)，委托 self.logits_processor(self.lm_head, hidden_states, skip_gather=True) 只在本地 vocab 分片内算 logits，从而可与已有的 sharded sampling 框架（compute_logits 全量 vs compute_logits_local 分片）对齐；recipe YAML 在 hopper 与 default 策略下加 --enable-batch-sharded-sampling；e2e 测试参数化地新增 Inkling2（随机权重、load_format=dummy、skip_tokenizer_init）用例，并把 _local_logits_match_full 改为读取 model.config.get_text_config() 的 hidden_size/vocab_size（适配多模态外层 config），同时给 _generate 增加 **llm_kwargs 透传（load_format 等）。风险低：仅新增一个方法 + 测试/配方开关，不影响未开启 batch-sharded sampling 的路径。",
+      "tags": [
+        "feature",
+        "model-executor",
+        "sampling",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Model] Inkling2: support batch-sharded sampling (#70342)\n\nSigned-off-by: Simon Veitner <sveitner@redhat.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>"
+    },
+    {
+      "sha": "c1884d3d7f5b7bba3a78e3a71ea01eb6037e7d7e",
+      "message": "[Bugfix][Kernel] MXFP4 cutlass MoE: fix experts quant out-of-bounds read for expert counts not divisible by 4 or 16 (#61336)\n\nSigned-off-by: Jerry Quinn <jlquinn@us.ibm.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>\nCo-authored-by: mergify[bot] <37929162+mergify[bot]@users.noreply.github.com>\nCo-authored-by: Tyler Michael Smith <tlrmchlsmth@gmail.com>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "bugfix",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "ebbbff8d9c4caea0edd653c99e65e1344148ea5c",
+      "comment": "多模态字段批处理的 dtype 提升修复：MultiModalBatchedField.batch / MultiModalFlatField.batch（包括 concat 与 padded_concat 两条路径）之前用 batch[0].new_empty/new_zeros 预分配输出，输出 dtype 固定为第一个张量的 dtype，于是混合 dtype（如 uint8 与 bf16 的 image_embeds、fp16 与 bf16、int32 与 int64）在 stack/cat 时被静默窄化或截断，导致同一请求内不同图片 embedding 的数值被改写。新增 _promote_dtypes() 依序调用 torch.promote_types 复刻 stack/cat 的语义，并把 dtype 显式传给输出分配；pin_memory 语义保持不变。测试按 stack/concat/padded_concat × 7 组 dtype 组合参数化，特意构造 fp16 下会下溢（2^-25）、超出 int32 范围（2^31）、uint8 与浮点混用、BF16 中点附近等会在中间转换中改变结果的值，并双向验证顺序无关与 pinned 状态；入口侧新增两个 image_embeds 混合 dtype 的 chat completion 一致性用例。风险低，属于纯正确性修复，且实现紧贴 torch.cat/stack 的既有提升规则。",
+      "tags": [
+        "bugfix",
+        "multimodal",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][Multimodal] Preserve dtype promotion when batching tensor fields (#70397)\n\nSigned-off-by: litongxuan <25120324@bjtu.edu.cn>"
+    },
+    {
+      "sha": "f8cb60fa994dc60b0df62eca1595db0d2eaf0918",
+      "comment": "修复 EagleMistralLarge3ForCausalLM.__init__ 中直接给 vllm_config.model_config / vllm_config.quant_config 赋值的副作用：此前草稿模型构造会把调用方（target）的 VllmConfig 原地改写，导致后续 target 模型的 is_multimodal_model、quant_config 等状态被污染。改为用 vllm.config.replace() 生成一份只含 draft_model_config 与 draft_quant_config 的 draft VllmConfig，并通过 set_current_vllm_config(draft_vllm_config, prefix=prefix) 上下文让父类（MistralLarge3 基类）在正确的 config 视图中初始化，从而隔离 target 与 draft 配置。新增的 test_eagle_mistral_large3_preserves_target_config 验证 config.model_config 仍是原 target、quant_config 不被替换，以及 model.config 指向 draft 的 hf_config。改动局限在 EAGLE spec-decode 模型构造，不改变任何跨平台接口，风险低；但依赖 replace() 与 set_current_vllm_config 的语义正确（上下文退出后 current config 恢复），若其它 EAGLE 模型也有类似原地赋值需后续统一。",
+      "tags": [
+        "bugfix",
+        "spec-decode",
+        "model-executor",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响。变更仅涉及 vllm/model_executor/models/mistral_large_3_eagle.py 的 EAGLE 草稿模型构造逻辑，使用 vllm.config 已有的 replace() 与 set_current_vllm_config()，未修改 Platform/Worker/ModelRunner/Attention 等 vllm-ascend 继承或覆写的接口；vllm-ascend 未注册或替换该模型类。",
+        "testing": "无影响。新增测试位于 vllm 自身的 tests/model_executor/test_mistral_large_3_eagle.py，不涉及 NPU 路径。",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][Spec Decode] Isolate Mistral EAGLE draft configuration (#67515)\n\nSigned-off-by: Sandeep Agrawal <sandeepa@nvidia.com>\nCo-authored-by: Benjamin Chislett <chislett.ben@gmail.com>\nCo-authored-by: mergify[bot] <37929162+mergify[bot]@users.noreply.github.com>"
+    },
+    {
+      "sha": "dae5341d4eb34d2817fece1f428ded3ba85a1f53",
+      "comment": "为 MistralTokenizer.apply_chat_template 增加 image_pil 内容支持：此前 image_pil 形式的 chat content 会原样传给 mistral-common 的 apply_chat_template 而无法识别；现在新增 _image_pil_parts_to_urls 把含 image_pil 的 part 转成 {type: image_url, image_url:{url: data-url}}，其中先经 normalize_image 应用 EXIF 方向，确保 mistral-common 计算的图像 token 数与 vLLM 视觉处理器看到的一致。转换对 list 与 tuple 两种 content 容器都生效，且显式处理 type 为 None 的裸 image_pil part。测试覆盖 list/tuple、有无显式 type、EXIF 旋转等组合，并断言渲染结果与等价 image_url 完全一致。改动局限于 tokenizer/renderer 层，不引入新接口，风险低；注意 encode_image_url 走 base64 data URL，超大 PIL 图片会有额外编码开销。",
+      "tags": [
+        "bugfix",
+        "tokenizer",
+        "frontend",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响。变更位于 vllm/tokenizers/mistral.py（MistralTokenizer.apply_chat_template 的输入归一化），与 NPUPlatform、NPUWorker、NPUModelRunner、Ascend Attention 后端等 vllm-ascend 接口无关，输入预处理在平台无关的 renderer/tokenizer 层完成。",
+        "testing": "无影响。新增测试位于 vllm 的 tests/renderers/test_mistral.py（CPU 侧渲染测试），不涉及 NPU 执行路径。",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][Frontend] Support image_pil chat content in MistralTokenizer (#70646)\n\nSigned-off-by: Isha Garg <174958853+IshaGarg1103@users.noreply.github.com>\nCo-authored-by: Antigravity <noreply@google.com>"
+    },
+    {
+      "sha": "63fa68bc70a245cadf07c8e72f6233ce589faea2",
+      "message": "[ROCm][Bugfix] Fix RDNA4 Octave build with a GCC host compiler (#70859)\n\nSigned-off-by: Micah Williamson <micah.williamson@amd.com>\nCo-authored-by: Cursor <cursoragent@cursor.com>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "bugfix",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "2b2cecbcd0887bd350084d68fdc883764714c798",
+      "message": "[Rust Frontend] Add `GrpcLlm` (#70224)\n\nSigned-off-by: Sage Ahrac <sagiahrak@gmail.com>\nSigned-off-by: Bugen Zhao <i@bugenzhao.com>\nCo-authored-by: Bugen Zhao <i@bugenzhao.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "feature",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "2eac7fa8582f65d693a5e8e69185724be494e2a6",
+      "message": "[Rust Frontend] Build ServerConfig before choosing the LLM (#70228)\n\nSigned-off-by: Sage Ahrac <sagiahrak@gmail.com>\nCo-authored-by: Bugen Zhao <i@bugenzhao.com>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "c779b521425f9b4cea1ff5e28a297e7b03b873ab",
+      "message": "[Rust Frontend] Make LlmInfo.fingerprint optional (#70226)\n\nSigned-off-by: Sage Ahrac <sagiahrak@gmail.com>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "c196c3fbdf5f14044f844dec5afd57b5a79365d2",
+      "comment": "解决“从已初始化 CUDA 的进程 fork 出的子进程再次初始化 CUDA 失败”的问题：在 vllm/utils/platform_utils.py 新增 cuda_is_in_bad_fork()，用 torch.cuda._is_compiled() 做守卫后调用 torch.cuda._is_in_bad_fork()；在 system_utils._maybe_force_spawn() 中把它作为 elif 分支（位于 cuda_is_initialized 之后），当检测到 bad fork 时把启动方式强制为 spawn 并记录原因。这样测试里那些为规避该崩溃而手动 monkeypatch VLLM_WORKER_MULTIPROC_METHOD=spawn 的用例（test_default_mm_loras、test_dots_ocr、test_maverick、test_mm_prefix_lm、test_replayssm_decode 等）可以删除冗余设置，行为由框架统一保证。改动触及所有平台共用的进程启动判定逻辑，但新分支被 torch.cuda._is_compiled() 严格限定在 CUDA 构建上，非 CUDA 平台不会进入该分支；test_system_utils 的 mock 列表同步加入 cuda_is_in_bad_fork 保证原有断言不受影响。风险主要在 _maybe_force_spawn 的判定顺序（bad-fork 放在 cuda_is_initialized 的 elif 之后，保证已初始化时优先报告“CUDA is initialized”），以及某些场景下 fork 被替换为 spawn 后的启动开销变化。",
+      "tags": [
+        "bugfix",
+        "utils",
+        "multiprocessing",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响。新增的 cuda_is_in_bad_fork() 仅在 torch.cuda._is_compiled() 为真时查询 torch.cuda._is_in_bad_fork()，属纯 CUDA 平台逻辑；NPU 使用 PrivateUse1 后端，不会进入该分支，system_utils._maybe_force_spawn 在 NPU 上的判定行为与之前一致（仍由 initialize 状态/XPU 等既有分支决定）。变更未修改 vllm/platforms/interface.py、worker、executor 等 vllm-ascend 依赖的接口。",
+        "testing": "无影响。测试改动均为 vllm 内部用例删除冗余的 VLLM_WORKER_MULTIPROC_METHOD=spawn monkeypatch，并在 tests/utils_/test_system_utils.py 补充 cuda_is_in_bad_fork 的 mock；不涉及 NPU 用例。",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix] Force spawn in a process forked from one with CUDA initialized (#70792)\n\nSigned-off-by: khluu <khluu000@gmail.com>\nSigned-off-by: Harry Mellor <19981378+hmellor@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Harry Mellor <19981378+hmellor@users.noreply.github.com>"
+    },
+    {
+      "sha": "72fb4d263663f3c59ef064c96ab3763a8a7c4ad0",
+      "comment": "把 Python 侧的 VLLM_MAX_COMPLETION_PROMPTS（单次 /v1/completions 请求 batch 的 prompt 数量上限，默认 1024）对齐到 Rust 前端：rust/src/server/src/config.rs 新增 DEFAULT_MAX_COMPLETION_PROMPTS 常量与 ApiServerOptions.max_completion_prompts 字段；rust/src/cmd/src/cli.rs 增加隐藏的 --max-completion-prompts 参数并绑定该环境变量（只允许经 env 设置，value_parser=parse_int 保证与 Python int() 一致，1024.0 之类非法值报错）；completions 路由在 prepare 之前调用 validate_prompt_count 做校验并返回 400，单一 prompt（包括扁平 token-id 列表）不计数，与 Python validate_prompt_list_length 语义一致。同时在 vllm/v1/utils.py 的 _RUST_FRONTEND_ENV_ARGS 中补充 max_completion_prompts -> VLLM_MAX_COMPLETION_PROMPTS 映射，使 Python launcher 能把该 env 转发给 Rust 前端，并修正了 launchers 测试里的转发断言。测试覆盖默认值、显式 CLI/env 值、非法值、limit=1/0 边界、render 端点不受限等。风险低，改动集中在 Rust 前端与 launcher 转发，未触及引擎执行路径。",
+      "tags": [
+        "bugfix",
+        "frontend",
+        "rust",
+        "server",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响。变更主要位于 rust/ 前端（CLI 参数、ApiServerOptions、completions 路由校验），另在 vllm/v1/utils.py 的 _RUST_FRONTEND_ENV_ARGS 中新增一条环境变量转发映射；这些都在前端 server/launcher 层，与 NPUPlatform、NPUWorker、NPUModelRunner、Attention 后端、Scheduler 等 vllm-ascend 接口无交集。",
+        "testing": "无影响。测试改动为 Rust 侧 tests.rs 以及 vllm 的 tests/entrypoints/launchers/api_server/test_api_server_process_manager.py，均不涉及 NPU 路径。",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][Rust Frontend] Cap batched completion prompts at VLLM_MAX_COMPLETION_PROMPTS, like Python (#68988)\n\nSigned-off-by: Pushkal-Gupta <pushkalgupta2005@gmail.com>\nSigned-off-by: Bugen Zhao <i@bugenzhao.com>\nCo-authored-by: Bugen Zhao <i@bugenzhao.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "a639e3ca1b9f960023de5349109636fc8856fc95",
+      "message": "Title: [Test] Fix Kimi MLA TokenSpeed comparison capacity on Rubin (#70198)\n\nSigned-off-by: John Calderon <jcalderon@nvidia.com>\nCo-authored-by: Wei Zhao <51183510+wzhao18@users.noreply.github.com>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "bugfix",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    }
+  ],
+  "architecture_based_on_sha": "f26d9f432ced7b1087d02d29bffed2249df1a18e",
+  "architecture_generated_at": "2026-10-12T06:16:11.453660+08:00"
+}

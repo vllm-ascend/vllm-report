@@ -1,0 +1,317 @@
+{
+  "date": "2026-12-26",
+  "repo": "vllm-project/vllm",
+  "generated_at": "2026-12-27T05:24:12.857106+08:00",
+  "daily_summary": "当日变更主要围绕 RL rollout 辅助输出与 LoRA 版本化缓存隔离：新增通过 auxiliary objects 导出中间层隐藏态（hidden_state_layer_ids，配合 EAGLE3 taps、PP 限制、snapshot 校验与 v2 GPUModelRunner 的 attach_aux_output_connector），并修复 aux output D2H 拷贝对主机 pin 内存/非 CUDA 加速器的判定（从 src.is_cuda 改为 src.device + is_pin_memory_available + torch.accelerator stream）；LoRA 引入 lora_version 并贯通前缀缓存 block hash、多模态 mm_hash、Python 服务端协议与 Rust 前端（engine-core-client/server/gRPC）；此外包含 draft LM head 量化的平台扩展点、多模态 encoder 输出共享存储克隆、CuMem/XPU wake_up 备份拷贝重试、FA2 混合批次拆成 decode/prefill 两次调用、ROCm/Ergo amd_kernels 路由与行数边界调整、DeepSeek-V4 平台模型 loaded_params 修正，以及 Hygon BW1100 的 GLM-5.3-Flash 配方。",
+  "ascend_impact_summary": "当日没有 Platform / WorkerBase / AttentionBackend / Scheduler 等可继承接口的签名破坏。对 vllm-ascend 有实际影响的有五处：① vllm/v1/worker/gpu/model_runner.py（NPU v2 ModelRunner 的父类）改为通过 attach_aux_output_connector 初始化 aux 输出 connector，并在 attach 时置 use_aux_hidden_state_outputs=True，新增 hidden_state_layer_ids 导出能力；NPU v2 覆写的 initialize_kv_cache/sample 路径需确认不绕过 connector，NPU forward 需支持 use_aux_hidden_state_outputs/aux_hidden_states。② aux output D2H 拷贝从 src.is_cuda 改为 is_pin_memory_available + torch.accelerator.current_stream(src.device)，直接改变 NPU 上从同步 pageable 拷贝为 pinned 异步拷贝 + record_stream 的行为，需要 NPU 验证。③ LoRARequest 新增可选 lora_version，前缀缓存 block hash 与（enable_tower_connector_lora 时）多模态 mm_hash 在设置 version 时追加该字段、未设置时键完全不变；AscendScheduler/KVCacheManager/InputProcessor 自动继承，无代码改动。④ 多模态 encoder runner 新增 clone_shared_storage_outputs，NPU v2 若复用上游 gpu/mm encoder runner 会自动继承，需注意 torch._foreach_clone 在 NPU 的可用性。⑤ AllocationData 新增 needs_restore 字段（默认 False，向后兼容），但重试状态机只改在 CuMem/XPU allocator；Ascend 的 CaMemAllocator 不会自动获得该修复。其余 FA2 拆分、amd_kernels/Ergo、DeepSeek-V4 各平台模型实现、online 量化 draft head、recipe 与文档均为 CUDA/ROCm/XPU 特定或纯文档，不影响 Ascend。",
+  "commits": [
+    {
+      "sha": "d5f8dfa76b43fabf828eb378aba7abd44c483115",
+      "comment": "为 auxiliary output（RL rollout 产物）新增中间层隐藏态导出能力。AuxOutputConfig 增加 hidden_state_layer_ids（非负 ID 采用 EAGLE 层边界约定，可选末尾 -1 表示 final post-norm LM-head 输入），校验唯一递增且 -1 只能出现一次且在末尾，并新增 intermediate_hidden_state_layers 属性；VllmConfig 在 PP>1 且存在非负层 ID 时报错（final-only 允许 PP）；fields.py 将 FieldCaptureContext.hidden_states 扩展为 (final, [states]) 二元组（单张量旧形式兼容），新增 _snapshot_hidden_state_layers 按配置顺序 stack 成 [rows, layers, hidden_size] 并写 JSON metadata hidden_state_layer_ids，snapshot_field_tensor 增加 copy 开关用于避免二次拷贝；worker.py 新增 configure_hidden_state_layers（要求 SupportsEagle3，校验层数上限、与 EAGLE3 drafter taps 一致，否则拒绝），connector 暴露 uses_aux_hidden_states，新建 attach_aux_output_connector 统一创建 connector 并把 use_aux_hidden_state_outputs 置 True；v2 GPUModelRunner 在 profile_run 与 initialize_kv_cache 中调用 attach，采样后处理把 (hidden_states, aux_hidden_states) 传给 prepare_output；target_dependent_ar speculator 将 assert 改为按 getattr(method, None)=='eagle3' 判断，容忍 aux_hidden_states 仅在 eagle3 时传入。潜在风险：依赖模型实现 SupportsEagle3 / set_aux_hidden_state_layers 与 layer 约定；PP>1 组合被拒；snapshot 对 row 覆盖和层数做严格校验，配置错误会在 step 内抛错。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "config",
+        "distributed",
+        "model-runner",
+        "spec-decode"
+      ],
+      "ascend_impact": {
+        "ascend_affected": true,
+        "functionality": "改动的 vllm/v1/worker/gpu/model_runner.py 是 NPU v2 ModelRunner（vllm_ascend/worker/v2/model_runner.py）的父类。1) initialize_kv_cache 与 profile_run 现在调用 attach_aux_output_connector(self)，attach 时设置 runner.use_aux_hidden_state_outputs=True 并调用 configure_hidden_state_layers(model, ...)（依赖 SupportsEagle3/set_aux_hidden_state_layers，且若 speculative_config.uses_aux_hidden_states 则要求隐藏层 ID 与 drafter taps 完全一致）；NPU v2 覆写了 initialize_kv_cache 与采样路径（sample/postprocess_sampled），若覆写中直接调用 prepare_output 或跳过 connector 初始化，aux 输出功能在 NPU 上不可用（但不会破坏原有行为，字段默认为 None）。2) FieldCaptureContext.hidden_states 兼容单张量旧形式，NPU 侧现有传入方式不受影响。3) 采样后处理新增 aux_hidden_states 传参，NPU v2 若自实现采样后处理则不会导出中间层隐藏态。4) v1 路径 vllm/v1/worker/gpu_model_runner.py 未改动，NPU v1 runner 不受影响。",
+        "testing": "NPU 侧无现有 aux output 测试受影响；若需支持 RL rollout 的中间层隐藏态导出，需验证在 NPU v2 runner 上 profile_run 后 connector 被创建、use_aux_hidden_state_outputs 为 True、模型 forward 返回 aux_hidden_states，并验证 hidden_state_layer_ids=[...] 与 SupportsEagle3 校验行为。",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Feature] Export intermediate hidden states through auxiliary objects (#77771)\n\nSigned-off-by: vx120 <893600387@qq.com>\nSigned-off-by: aoshen02 <aoshen@inferact.ai>\nCo-authored-by: aoshen02 <aoshen@inferact.ai>",
+      "deep_analysis": {
+        "ascend_affected_confirmed": true,
+        "affected_interfaces": [
+          "vllm_ascend/patch/worker/patch_model_runner.py::initialize_kv_cache (monkey-patch replacing vllm.v1.worker.gpu.model_runner.GPUModelRunner.initialize_kv_cache; references removed upstream.get_aux_output_connector)",
+          "vllm_ascend/worker/v2/model_runner.py::NPUModelRunner (inherits GPUModelRunner profile_run/sample_tokens/capture_model; depends on use_aux_hidden_state_outputs wiring and the new tuple FieldCaptureContext)",
+          "tests/ut/worker/test_model_runner_v2_kv_cache.py::test_initialize_builds_aux_output_connector_when_enabled (patches the removed upstream.get_aux_output_connector)",
+          "vllm_ascend/xlite/xlite.py::_resolve_aux_layer_ids (aux layer resolution currently tied to speculative_config only)"
+        ],
+        "adaptation_effort": "low",
+        "adaptation_guide": "1) Update vllm_ascend/patch/worker/patch_model_runner.py::initialize_kv_cache (around lines 252-259). The commit removes `get_aux_output_connector` from vllm/v1/worker/gpu/model_runner.py and replaces it with `attach_aux_output_connector(runner)`. Replace the manual block:\n  if (connector := upstream.attach_aux_output_connector(self)) is not None:\n      connector.initialize_output_storage(kv_cache_config)\nso the Ascend vendored initializer matches upstream main. This is required both because `upstream.get_aux_output_connector` no longer exists and because `attach_aux_output_connector` sets `runner.use_aux_hidden_state_outputs = True` when `connector.uses_aux_hidden_states` (the new `aux_output_config.hidden_state_layer_ids` path). If 0.35.0 compatibility is still maintained, gate with `vllm_version_is(\"0.35.0\")`: on main use `upstream.attach_aux_output_connector(self)`; on 0.35.0 import `get_aux_output_connector` from `vllm.distributed.aux_output_connector.worker` (worker.py still exports it) and replicate the `use_aux_hidden_state_outputs` side effect if applicable.\n2) Update tests/ut/worker/test_model_runner_v2_kv_cache.py::test_initialize_builds_aux_output_connector_when_enabled to patch `upstream.attach_aux_output_connector` instead of `upstream.get_aux_output_connector`, and assert the new attach semantics (`runner.aux_output_connector` set, `initialize_output_storage` called, and `use_aux_hidden_state_outputs` set when `connector.uses_aux_hidden_states` is true). Add coverage using aux_output_config.hidden_state_layer_ids verifying NPUModelRunner/model.set_aux_hidden_state_layers and use_aux_hidden_state_outputs.\n3) No direct edits should be needed in vllm_ascend/worker/v2/model_runner.py execute_model/sample_tokens/capture_model because they call super()/inherit upstream methods, but verify the new `FieldCaptureContext(hidden_states=(hidden_states, aux_hidden_states))` path and that `capture_model` passes the updated `use_aux_hidden_state_outputs` into the ACL graph capture path (aclgraph_utils.capture already forwards it). Confirm the NPUModelRunner __init__ override at line ~248 remains compatible.\n4) Optional feature parity: update vllm_ascend/xlite/xlite.py::_resolve_aux_layer_ids so that when speculative_config is None it also reads vllm_config.aux_output_config.hidden_state_layer_ids / intermediate_hidden_state_layers, since aux hidden states can now be enabled without a drafter.\n5) Ensure Ascend-native model classes used with hidden_state_layer_ids implement SupportsEagle3 and set_aux_hidden_state_layers; otherwise configure_hidden_state_layers raises ValueError.",
+        "risk": "medium: The definite break is the monkey-patched GPUModelRunner.initialize_kv_cache in patch_model_runner.py referencing a module attribute removed by this commit (AttributeError when aux_output_config.enabled and the connector was not already created, plus test failure), and failing to adopt attach_aux_output_connector leaves the new intermediate-hidden-state feature unable to set use_aux_hidden_state_outputs on Ascend. The fix is small and localized, but the patch is a vendored copy of upstream initialize_kv_cache that must stay in sync and the 0.35.0/main version branching needs care."
+      }
+    },
+    {
+      "sha": "8a24dabe22883c1640cc81b5e1f8a55b7b558cbf",
+      "comment": "仅针对 FA2（fa_versions == {2}、dcp_world_size == 1、非 XPU）的性能优化：FlashAttentionMetadataBuilder 新增 split_mixed_batch 判定，在混合 batch（max_query_len>1）中用 split_decodes_and_prefills(decode_threshold=1) 识别前导单 token decode，metadata 增加 num_split_decodes 与偏移后的 prefill_query_start_loc；FlashAttentionImpl.forward 中把该混合 batch 拆成两次 _FA4_DENSE_ATTENTION_KERNEL 调用（前段 decode 用 max_seqlen_q=1、后段 prefill 用新的 cu_seqlens），以命中 FA2 的 packed-GQA/split-KV 路径，避免大部分 CTA 空转。理由：FA2 无 tile scheduler，grid 由 max_seqlen_q/64 决定。安全性：FA2 使用 UNIFORM_BATCH，混合批次不会进入 FULL CUDA graph 捕获/回放；代码通过 assert 要求 dynamic_causal/rswa_aux/mm_aux 为 None，且仅在 decode 与 prefill 都存在时才拆分（num_split_decode_tokens == num_split_decodes）。风险局限于 FA2 CUDA 后端，非 FA2/其它平台逻辑未变。",
+      "tags": [
+        "performance",
+        "low-risk",
+        "attention"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][Attention] FA2: split mixed prefill/decode batches into two calls (#58013)\n\nSigned-off-by: RunguoLi <li19107254665@gmail.com>\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: Wentao Ye <44945378+yewentao256@users.noreply.github.com>"
+    },
+    {
+      "sha": "e110b3b0156d0a50f1e49b9e40722e900a775f62",
+      "comment": "修复 aux output connector 的主机拷贝对设备类型与 pin 内存支持的错误假设。之前用 src.is_cuda 判定是否分块 pin 与 non_blocking，导致 NPU/XPU 等非 CUDA 加速器永远走同步 pageable 拷贝；且即使 is_pin_memory_available() 为 False 也会尝试 pin。改为 pin_memory = src.device.type != 'cpu' and is_pin_memory_available()，slab 复用条件新增 `pin_memory and not slab.is_pinned()`（首次可能先分配 pageable，需要时升级为 pinned），copy_ 的 non_blocking 与 record_stream 都改为基于 pin_memory，并使用 torch.accelerator.current_stream(src.device) 取代 torch.cuda.current_stream。测试新增 test_aux_output_copy_reuses_slot_across_devices（按 pin_available 参数化，使用 torch.accelerator 设备），验证跨 device/cpu 源的拷贝正确、slab 升级为 pinned 并在后续 copy 中复用同一内存。风险：在非 CUDA 加速器（尤其 NPU）上首次启用 pinned host slab + non_blocking + record_stream 组合，行为与之前不同，需确认 NPU 的 pin 内存与 record_stream 语义。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "distributed",
+        "platform"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "vllm/distributed/aux_output_connector/worker.py 的 D2H slab 拷贝路径（AuxOutputWorkerConnector 的 host slab 分配与拷贝）从 src.is_cuda 改为 src.device.type != 'cpu' and is_pin_memory_available()，并使用 torch.accelerator.current_stream(src.device) + src.record_stream。这直接改变 NPU 张量的行为：此前 NPU 源走同步 pageable 拷贝且不 pin；现在会分配/升级 pinned host slab、使用 non_blocking 拷贝并在 NPU 当前流上 record_stream。NPUPlatform 已覆写 is_pin_memory_available()，因此该值能正确反映 Ascend 平台能力；但 pinned host 分配、non_blocking D2H 与 record_stream 在 torch_npu 下的语义和正确性需被验证（若 torch_npu 的 pinned 内存或 record_stream 不支持/异常，会在此路径首次暴露）。其余部分（NeedsRestore 等）不涉及。",
+        "testing": "上游新增 test_aux_output_copy_reuses_slot_across_devices（pin_available=True/False 两参数化，自动选择 torch.accelerator 设备，覆盖 CPU→CPU、NPU→CPU、再次 CPU 源并断言 first 未 pinned、second pinned（当平台支持）、second/third 共享内存），需要能在 Ascend CI 上运行以验证 NPU 场景；同时建议覆盖 is_pin_memory_available() 返回 False 时仍走同步 pageable 路径。",
+        "needs_test_update": true,
+        "suggested_test_areas": [
+          "tests/distributed/aux_output_connector/test_store.py (在 NPU 上运行 test_aux_output_copy_reuses_slot_across_devices)",
+          "vllm_ascend/platform.py is_pin_memory_available / NPU aux output D2H 拷贝路径相关测试"
+        ]
+      },
+      "message": "[Bugfix][RL] Respect host pinning support in auxiliary output copies (#77535)\n\nSigned-off-by: wangx700 <wangxin700@huawei.com>",
+      "deep_analysis": {
+        "ascend_affected_confirmed": false,
+        "affected_interfaces": [],
+        "adaptation_effort": "low",
+        "adaptation_guide": "",
+        "risk": ""
+      }
+    },
+    {
+      "sha": "77359d180e3602a6ac00c4a08cb5decdb5cfca89",
+      "comment": "修正 DeepSeek-V4/V4.1 各平台模型（amd/cpu/nvidia/xpu 与 v41 的 amd/nvidia）权重加载中的 loaded_params 记录：把 loaded_params.add(name_mapped) 从 EP 广播分支的循环外移入 `if success` 分支，只有本 rank 实际写入（EP 给出 success）的专家分片参数才被标记为已加载；否则本 rank 未写入的分片也会被计入 loaded_params，导致直接权重 reload / 校验误判（认为已加载而未更新或校验通过）。v41 nvidia 版本同时移除了 `if name_mapped is not None: loaded_params.add(...)`。纯模型加载逻辑修正，不改动共享接口。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "model-executor"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][RL][DSv4] Only record loaded_params when EP rank writes expert shard (#78001)\n\nSigned-off-by: aoshen02 <aoshen02@users.noreply.github.com>\nCo-authored-by: aoshen02 <aoshen02@users.noreply.github.com>"
+    },
+    {
+      "sha": "cabf1007a8ca79994d5b9e252d255e5324414705",
+      "comment": "将 vllm/model_executor/utils.py 的 refill_derived 从“单张量同 shape/dtype/device 原地 copy_”泛化为对结构化对象（tuple、dataclass、带 __dict__ 的对象）递归收集叶子张量/None，要求 type(old) is type(new)、叶子数量与结构一致且每个叶子 shape/stride/dtype/device 均匹配时才原地 refill（跳过 data_ptr 相同的叶子），否则回退为 setattr 替换。ROCm 的 deepseek_v41/ergo akr post_load 全部改用 refill_derived，使直接 reload 时 amd_kernels 预打包权重、FusedEp8/SharedExpert 等句柄、MHC gate 打包张量、_wqa_wkv_scale/_wo_b_scale 等派生对象在 ACL/CUDA graph 捕获后保持地址（同时修复读 weight 时需取 base_layer 以兼容 LoRA 包装，akr_indexer 跳过已存在 indexer）。风险：1) 判定条件新增 stride 相等；stride 不同时不再原地 copy_ 而回退 setattr，若存在捕获图将丢失地址稳定性（对 ROCm 现有调用方应为一致布局）；2) _iter_leaf_tensors 递归 __dict__ 对复杂对象有遍历开销；3) 仍有调用旧行为依赖 shape/dtype/device 相等即可 copy_ 的第三方（如 Ascend 若将来复用）需注意 stride 约束。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "model-executor"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][RL][ROCm] Refill amd_kernels handles and derived tensors in place on direct reload (#77968)\n\nSigned-off-by: aoshen02 <aoshen02@users.noreply.github.com>\nCo-authored-by: aoshen02 <aoshen02@users.noreply.github.com>"
+    },
+    {
+      "sha": "31f9bd03b1e86ecfeaf42666074b59aa8f779931",
+      "comment": "ROCm/Ergo 的 amd_kernels 路由边界调整：docs 与 akr_glue.py 将边界路由 MAX_ROWS 从 16384 提至 32768（kernel 上限，以下由 amd_kernels 的 blocker 表决定），BRANCH_ONLY_ROWS 上限随之变为 4096..32768；ops/moe.py 将 moe_router 的 ROUTER_MAX_ROWS 从 288 提到 1024，并通过 inspect.signature(prepare_expert_routing) 检测安装版本是否支持 `sort` 参数，支持时传 sort=False 让 moe_experts 自己排序（去除路由内重复的专家排序）；blocker 拒绝原因文案相应调整。属于版本兼容的性能/边界开关，纯 ROCm 模型实现。",
+      "tags": [
+        "performance",
+        "low-risk",
+        "model-executor"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[ROCm][Ergo] moe_router without the expert sort; router and boundary routes up to the amd_kernels entry's rows (#75261)\n\nSigned-off-by: Matthew Wong <Matthew.Wong2@amd.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: mergify[bot] <37929162+mergify[bot]@users.noreply.github.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "9fb640bc298a2de929050e03f66fcab1603ddc5b",
+      "comment": "两处 ROCm/Ergo amd_kernels 细节修正：1) verify_fp8kv 不再无条件对非连续 q 做 contiguous（会破坏调用方原始布局并额外拷贝），而是先用原始（可能 strided）q 调 blocker；只有 blocker 报错且 q 非连续时才 contiguous 并把 args 换为新 q 再调一次 blocker，兼容旧版 amd_kernels 需要连续 q 的情况；2) warmup 请求数从 (1,5,17) 扩展到 1/2/4/8/16/32/64，以覆盖 CU 分档（tier 边界为 CU/2^k 与 16 requests）下的全部 kernel/combine 变体，避免在 32-64 请求档位首次运行时编译/选择未预热变体。仅影响 ROCm Ergo 注意力路径。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "performance",
+        "model-executor"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[ROCm][Ergo] Pass the strided q to amd_kernels verify_fp8kv; warm up the 32-64-request combine (#75274)\n\nSigned-off-by: Matthew Wong <Matthew.Wong2@amd.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: mergify[bot] <37929162+mergify[bot]@users.noreply.github.com>"
+    },
+    {
+      "sha": "8215411643d993d06e1fbcc9b0806f58b68cdfef",
+      "comment": "为 LoRA 适配器引入 lora_version，用于在权重同名同路径替换时隔离前缀缓存与（enable_tower_connector_lora 时）多模态编码缓存。核心实现：LoRARequest（vllm/lora/request.py）尾部新增可选字段 lora_version；kv_cache_utils._gen_lora_extra_hash_keys 在 version 非 None 时返回 ('lora', name, path, version) 四元组，None 时保持原三元组（旧缓存键不变，兼容已有持久化/前缀缓存）；InputProcessor._mm_identifier 在启用 tower connector lora 时把 lora_name/lora_path 以及（若设置）lora_version 一起 hash_factors；服务端 LoadLoRAAdapterRequest 与 _attach_router 接入 lora_version，OpenAIServingModels 传递给 LoRARequest，并把“同路径原地 reload”告警条件改为 path 与 version 均相同才告警；Rust 前端同步：protocol.lora::LoraRequest 增加 serde(default) lora_version、prompt_block_hasher 的 LoraKey/ExtraKey 与 pickle/cbor 编码都仅在 version 存在时追加字段、server LoraManager/AppState/routes/Control gRPC 逐层传递 lora_version（Control gRPC 传 None）、prompt_block_hash_vectors.json 增补 SHA256 与 SHA256_CBOR 的新向量、python_compat 与 Rust 客户端夹具同步；文档说明必须结束在途请求后再替换权重，SageMaker /adapters 不支持 lora_version。风险：协议字段新增需 Python/Rust 两侧一致（已有夹具覆盖）；若调用方替换权重却未递增 lora_version，仍会复用旧 KV（属使用约束，已在文档与告警中说明）。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "lora",
+        "kv-cache",
+        "entrypoints"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "影响共享的 LoRA 请求结构与前缀缓存 key 计算：1) vllm/lora/request.py::LoRARequest 尾部新增可选字段 lora_version（默认 None），Ascend 侧任何以位置参数构造 LoRARequest 的代码（vllm_ascend 的 LoRA spec decode、测试、worker patch）不受影响；2) vllm/v1/core/kv_cache_utils.py::_gen_lora_extra_hash_keys 在设置 lora_version 时把 ('lora', name, path, version) 纳入 block hash，未设置时与原三元组完全一致——AscendScheduler 继承上游调度、使用上游 KVCacheManager/BlockPool 的 hash 计算，因此自动继承该隔离语义，无需改码；3) vllm/v1/engine/input_processor.py::_mm_identifier 在 enable_tower_connector_lora 时把 lora_version 计入 mm_hash，Ascend 多模态 + LoRA 路径（使用上游 InputProcessor）自动继承；4) vllm/entrypoints/serve/lora/protocol.py 与 openai serving 的字段为可选，vllm-ascend 无相关 patch，无需改动。Rust engine-core-client/server 的变化只影响 Rust 前端，Python 引擎的 Ascend 部署不涉及。",
+        "testing": "现有 NPU 测试不需要修改：未设置 lora_version 时 block hash 与 mm_hash 与变更前完全一致。若需要覆盖 NPU 场景，可参考上游 tests/v1/core/test_kv_cache_utils.py::test_lora_path_or_version_change_changes_block_hashes 与 tests/entrypoints/e2e/serve/lora/test_lora_adapters.py::test_lora_version_isolates_prefix_cache，在 Ascend 上验证同名同路径 reload 且递增 lora_version 后 cached_tokens 归零。",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Core][LoRA] Add lora_version to prefix-cache keys (#77789)\n\nSigned-off-by: Jee Jee Li <jeejeelee@inferact.ai>\nCo-authored-by: aoshen02 <aoshen@inferact.ai>\nCo-authored-by: Tony Lin <tony.lin@intel.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "deep_analysis": {
+        "ascend_affected_confirmed": false,
+        "affected_interfaces": [],
+        "adaptation_effort": "low",
+        "adaptation_guide": "",
+        "risk": ""
+      }
+    },
+    {
+      "sha": "9d49a78b231fb8d2a278f59806f1d506927d3a46",
+      "comment": "为 draft LM head 量化增加平台扩展点并补 int8 别名。QuantizationConfigArgs 的 draft_lm_head 字段把 'int8' 映射为 QuantSpec(weight=int8_per_channel_static)；SpeculativeConfig._parse_draft_lm_head_quantization 改用 QuantizationConfigArgs(draft_lm_head=...).draft_lm_head 解析（保留 fp8→fp8_per_channel、nvfp4→nvfp4_weight_only 别名）；OnlineQuantizationConfig 新增 for_draft_lm_head(spec) 类方法：在 CUDA 且 current_platform.supports_fp8() 为 False 且 spec 未显式设置 activation 时，把 fp8_per_channel_static 的 activation 显式置 None（回退到 weight-only W8A16），显式 activation 优先；lm_head_quant_config 通过 get_quantization_config('online') 解析注册的 online 配置类，若其是 OnlineQuantizationConfig 子类则调用其 for_draft_lm_head（允许平台/自定义子类覆盖 draft head 构建，且每次返回新实例，独立于 verifier 的 online 配置）。文档补充 int8 别名与 for_draft_lm_head 说明。风险低：改动 additive，CUDA 特判不影响其他平台，get_quantization_config 未注册时回退到 OnlineQuantizationConfig 默认实现。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "quantization",
+        "config",
+        "spec-decode"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Spec Decode] Allow platform-provided draft_lm_head_quantization formats (#67908)\n\nSigned-off-by: zhaomingyu13 <zhaomingyu13@h-partners.com>"
+    },
+    {
+      "sha": "6786b9c974ff095886eeeef97f28dfa667cea14a",
+      "comment": "修复多模态 encoder 输出以共享底层 storage 的视图形式被 per-item 缓存、从而单个 cached item 钉住整批 tensor 存储的内存问题。vllm/v1/worker/utils.py 新增 clone_shared_storage_outputs(outputs)：对 untyped_storage().nbytes() > output.nbytes 的切片用 torch._foreach_clone 一次性复制，返回新列表；vllm/v1/worker/gpu/mm/encoder_runner.py 与 cpu/encoder_runner.py 的 execute_mm_encoder 在收集 batch_outputs 后调用该函数，并 del batch_outputs（gpu 版还 del cudagraph_output）避免原批仍持有整块存储；encoder_cudagraph.py 的 eager_fast_path 复用同一 helper（删掉重复实现）。测试新增 test_encoder_outputs_do_not_share_batch_storage 模拟 embed_multimodal 返回同一大 tensor 的切片，断言每个输出 untyped_storage().nbytes() == nbytes 且数值不变。风险：torch._foreach_clone 需要目标设备支持（NPU 上需确认 torch_npu 是否实现该 foreach 算子）；仅在检测到共享存储时发生额外一次拷贝，代价可接受。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "worker",
+        "multimodal"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "vllm/v1/worker/utils.py 新增平台无关 helper clone_shared_storage_outputs（依赖 torch._foreach_clone）；vllm/v1/worker/gpu/mm/encoder_runner.py 的 EncoderRunner.execute_mm_encoder 会在返回前克隆共享 storage 的 per-item 视图并删除 batch_outputs。NPU v2 ModelRunner（继承 vllm/v1/worker/gpu/model_runner.py）若使用上游 mm encoder runner 路径，则自动继承该修复，NPU 多模态 encoder 缓存不再因单个 item 钉住整批 tensor；Ascend 的 _310p 或自建 encoder runner（若存在）需对齐相同处理。需要关注 torch._foreach_clone 在 torch_npu 上是否可用/高效，若不可用会在首次出现共享存储视图的批量编码时报错（此前不会）。vllm/v1/worker/cpu/encoder_runner.py 的变化与 Ascend 无关。",
+        "testing": "上游 tests/v1/worker/test_encoder_runner.py::test_encoder_outputs_do_not_share_batch_storage 使用 CPU/通用 torch 算子，可在 NPU 环境运行或改造为 NPU tensor 版本以验证 torch._foreach_clone 与 storage 大小断言；同时验证启用 encoder cache 时 NPU 多模态输出的内存占用不再随批次膨胀。",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][Multimodal] Clone shared-storage encoder outputs before caching (#77549)\n\nSigned-off-by: Ylean <61880605+Woolgathererer@users.noreply.github.com>\nCo-authored-by: mergify[bot] <37929162+mergify[bot]@users.noreply.github.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "deep_analysis": {
+        "ascend_affected_confirmed": false,
+        "affected_interfaces": [],
+        "adaptation_effort": "low",
+        "adaptation_guide": "",
+        "risk": ""
+      }
+    },
+    {
+      "sha": "3e9433c5c4168e9d7b0772d3d1e7ff9cff3e8a0a",
+      "message": "[Docs][KV Connector] Add a Mooncake P/D compatibility matrix (#76812)\n\nSigned-off-by: Yizhou Liu <liu_yizhou@outlook.com>\nCo-authored-by: mergify[bot] <37929162+mergify[bot]@users.noreply.github.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "feature",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "9eb61b757553a0823ccc1ddb46b26a1ab7812898",
+      "comment": "仅修改 recipes/models/zai-org/GLM-5.3-Flash.yaml：新增 Hygon BW1100 8x 的 channel_fp8_w8a8 变体（ModelScope checkpoint、DTK 26.10 + vLLM 0.28.1 镜像、FLASHMLA_SPARSE / fp8_ds_mla / aiter / DP8+EP8 参数）、bw1100_8x 硬件条目与 dp8ep8 预设、硬件说明与来源链接，并为 hcu 硬件增加 reasoning-parser glm45 与 3-token MTP（含 use_local_argmax_reduction）的 hardware_overrides。纯配方/文档配置，不涉及引擎代码。",
+      "tags": [
+        "docs",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Recipes] GLM-5.3-Flash: add Hygon BW1100 8x channel FP8 W8A8 (#77814)"
+    },
+    {
+      "sha": "20a55dfe0f4bf30a7a519990d9515922264f5772",
+      "message": "[Rust Frontend] Avoid cloning decoded images before Rust preprocessing (#77964)\n\nSigned-off-by: Ylean <61880605+Woolgathererer@users.noreply.github.com>\nCo-authored-by: Isotr0py <Isotr0py@outlook.com>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "89353a379f439ce2ea8daa0c12ed00c741290b37",
+      "comment": "修复 CuMem (CUDA/ROCm) 与 XPU allocator 在 wake_up 的 H2D 备份拷贝失败后的状态不一致问题。AllocationData 新增 needs_restore: bool = False（尾部、带默认值）；wake_up 中改为：若 is_asleep 则先 _create_and_map 并置 is_asleep=False、needs_restore=True，已映射（needs_restore）则只 synchronize；有 cpu_backup_tensor 时拷贝，成功后才清 needs_restore；_put_to_sleep 遇到 needs_restore 时先 synchronize，offload 分支仅在非 needs_restore 时才从设备覆写 host backup（保证失败后再次 sleep 不会覆盖可复用的备份），finally 清 needs_restore；遍历改为 list(pointer_to_data.items()) 防释放过程中修改字典。CudaRTLibrary.CUDART_CHECK 在抛出错误前调用 cudaGetLastError 清除非粘性运行时错误，避免下一个 torch op 误报。测试通过注入 cudaMemcpy/XPU memcpy 失败验证三条路径：失败→重试只 copy 未恢复的分配且 runtime 干净、失败后覆写设备内存→sleep 保留备份→wake_up 恢复原值。风险中：状态机改动较大，需确认 sleep 期间备份不被破坏；仅覆盖 CuMem/XPU 两种 allocator，其他平台 allocator（如 Ascend 的 CaMemAllocator）若复用 AllocationData 不会自动获得该重试语义。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "device-allocator"
+      ],
+      "ascend_impact": {
+        "ascend_affected": true,
+        "functionality": "共享数据结构 vllm/device_allocator/__init__.py::AllocationData 新增 needs_restore: bool = False（追加在 is_asleep 之后、带默认值，位置参数与关键字构造均向后兼容）。修复逻辑本身只改 vllm/device_allocator/cumem.py::CuMemAllocator._put_to_sleep/wake_up 与 vllm/device_allocator/xpumem.py::XpuMemAllocator；这些平台特定 allocator 不被 Ascend 使用。Ascend 的 vllm_ascend/device_allocator/camem.py::CaMemAllocator 是自己的 sleep/wake_up 实现（NPUPluggableAllocator），本 commit 不会改变其行为，也不会因新增字段而破坏——但如果 CaMemAllocator 复用 AllocationData，它在失败路径上仍可能保留旧的状态不一致问题；若 Ascend 希望获得同样的“失败后仅重试未恢复分配、sleep 不覆写 host backup”语义，需在 camem.py 中镜像 needs_restore 状态机。cuda_wrapper.py 的 CUDART_CHECK 属 CUDA 专属。",
+        "testing": "现有 NPU sleep/wakeup 测试不受影响（needs_restore 默认 False）。建议在 Ascend 的 sleep mode 测试中补充“wake_up 拷贝失败后重试且在重试前再次 sleep 不损坏备份”的场景，验证 CaMemAllocator 是否也存在同类状态不一致。",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][CuMem] Retry the host backup copy in wake_up (#64465)\n\nSigned-off-by: Yunong He <ali_yuno@linux.alibaba.com>\nCo-authored-by: aoshen02 <aoshen@inferact.ai>\nCo-authored-by: vllm-agent <claw@inferact.ai>\nCo-authored-by: mergify[bot] <37929162+mergify[bot]@users.noreply.github.com>",
+      "deep_analysis": {
+        "ascend_affected_confirmed": true,
+        "affected_interfaces": [
+          "vllm_ascend/device_allocator/camem.py::CaMemAllocator (subclasses vllm.device_allocator.cumem.CuMemAllocator; inherits the changed wake_up() and _put_to_sleep() and overrides _copy())",
+          "vllm.device_allocator.AllocationData (new needs_restore field consumed by inherited CaMemAllocator sleep/wake state machine; imported by camem.py)",
+          "vllm_ascend/device_allocator/sleep_mode_backend.py::CaMemBackend (resume/discard dispatch into allocator.wake_up/discard)"
+        ],
+        "adaptation_effort": "low",
+        "adaptation_guide": "The upstream state machine (AllocationData.needs_restore + CuMemAllocator._put_to_sleep/wake_up) is inherited automatically by CaMemAllocator, but the retry fix is ineffective on Ascend because CaMemAllocator._copy() calls acl.rt.memcpy(...) and ignores its non-zero error return (whereas upstream _copy raises via CUDART_CHECK). Adapt vllm_ascend/device_allocator/camem.py::CaMemAllocator._copy to capture the acl.rt.memcpy return code and raise RuntimeError on failure (mirroring expert_offload_manager.py), keeping the existing DEVICE_TO_HOST/HOST_TO_DEVICE selection based on src_ptr membership in pointer_to_data; confirm wake_up retries pass src_ptr=cpu_ptr so direction resolves to HOST_TO_DEVICE. Ensure _put_to_sleep's new 'if data.needs_restore: torch.accelerator.synchronize(data.handle[0])' path and skipping the device->host copy when needs_restore=True behave correctly with CaMemAllocator's existing sleep() override. Add unit tests in tests/ut/device_allocator/test_camem.py mirroring upstream test_wake_up_retries_host_backup_after_copy_failure (mock camem memcpy to fail once, assert needs_restore retry restores data, and sleep after a failed wake preserves the original cpu_backup_tensor), plus verify NPUWorker.wake_up post-wake hooks (restore_mxfp_v_scales, _zero_null_block, sleep_wakeup_manager, _kv_cache_suspended) only execute after a successful wake. No changes are needed for vllm/distributed/device_communicators/cuda_wrapper.py (CudaRTLibrary/CUDART_CHECK unused by Ascend) or vllm/device_allocator/xpumem.py (XPU only).",
+        "risk": "Low-medium. Making wake_up raise on ACL memcpy failure changes Ascend wake error semantics: a failed wake leaves the allocation mapped but un-restored (is_asleep=False, needs_restore=True) and aborts NPUWorker.wake_up before its Ascend-specific post-wake steps (MXFP-V scale restore, null-block zeroing, ACL graph/HCCL wakeup, _kv_cache_suspended reset). Retry must correctly finish those steps, and the direction heuristic in CaMemAllocator._copy (src_ptr in pointer_to_data) must keep classifying device->host vs host->device copies correctly for both normal sleep and retried wake; existing tests should still pass since needs_restore defaults to False."
+      }
+    },
+    {
+      "sha": "0e94d321cae600b177156c72d74fcf8dc887780a",
+      "message": "[CI][ROCm] Run the ShardQ builder route test on ROCM_AITER_MLA_SPARSE and mirror ShardQ Metadata (#77839)\n\nSigned-off-by: Stefan Koncarevic <Stefan.Koncarevic@amd.com>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    }
+  ],
+  "architecture_based_on_sha": "f26d9f432ced7b1087d02d29bffed2249df1a18e",
+  "architecture_generated_at": "2026-10-12T06:16:11.453660+08:00"
+}

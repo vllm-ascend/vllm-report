@@ -1,0 +1,596 @@
+{
+  "date": "2027-01-01",
+  "repo": "vllm-project/vllm",
+  "generated_at": "2027-01-02T07:16:04.349770+08:00",
+  "daily_summary": "当日变更主要围绕几个方向展开：（1）MRV2 的 CUDA graph 体系连续两个重构——先引入 CudaGraphPlan 把 capture 描述符与 dispatch 匹配表统一（commit 2），再让各组件（model runner / speculator / model_state / CUDAGraphWrapper / BreakableCUDAGraphWrapper）各自释放自己持有的图并改用 capture 时动态查询全局 pool（commit 4）；（2）NVIDIA Thor sm_110 纳入 SM100 家族构建与运行时门控（commit 3）；（3）ROCm 上 int4 W4A16 AWQ 的 group-aligned MoE fast path（commit 1）；（4）KV Offload 系列性能与正确性修复（commit 6/7/8/10/11/14/15），覆盖 CPU offload 提交 pin 转移、无序 MultiConnector 加载与挂起 store 的冲突、secondary tier backpressure profile 继承、空闲写候选跟踪跳过、内部公共访问器化、retention lease 批量授予、连续 chunk 合并发 BlockStored；（5）AuxOutput 连接器整段 prompt KV 加载边界修复（commit 5）；（6）WeightCacheKey 结构化拆分子 key（commit 9）；（7）NIXL 新增 prepare 延迟指标（commit 12）；（8）standalone draft decode 清空 padded input_ids 的 spec decode 修复（commit 13）。",
+  "ascend_impact_summary": "当日对 vllm-ascend 真正有影响的只有 MRV2 相关的两个 CUDA graph 重构 commit（537c0cbd、c125c405）和 spec decode 修复 commit（3a5cc38a）。MRV2 CUDA graph 重构改变了 CudaGraphManager 的接口面（移除 _capture_descs 字段、新增 prepare_capture()/plan.capture_descs、dispatch 由 num_active_loras 改为 effective_num_loras、release_graphs 保留 plan），并移除了 CUDAGraphWrapper/BreakableCUDAGraphWrapper 的 graph_pool 实例属性（改为 capture 时查询 current_platform.get_global_graph_pool()），同时给 GPUModelRunner 增加 release_graphs、给 ModelState 增加 release_inner_cudagraphs hook。vllm-ascend 的 NPUModelRunner (V2) 继承 GPUModelRunner、ACLGraphWrapper 与 BreakableACLGraphWrapper 继承/镜像对应 wrapper、worker/patch_v2/patch_*_speculator.py patch 了 CUDA graph 管理器和 speculator，均需同步适配。spec decode 修复涉及 StandaloneARSpeculator 的 input_buffers 清理，vllm-ascend 的 draft speculator 若复用该路径也需同步。其余 KV Offload / NIXL / ROCm / sm_110 / WeightCacheKey / AuxOutput 变更均为平台或功能特定实现，vllm-ascend 不直接使用，无影响。",
+  "commits": [
+    {
+      "sha": "025f09c99445b966ece85537938199e56268f4b4",
+      "comment": "为 ROCm（gfx12x / gfx1100）上的 int4 W4A16 AWQ 权重新增 group-aligned Triton fast path：在 fused_moe_kernel_gptq_awq 里新增 USE_RDNA_AWQ_FAST_PATH / USE_A32 两个 constexpr 分支，直接按 nibble 对读取权重，把 group 级 scale / zero-point 提到 K 循环外，用 tl.dot 对偶偶/奇采样点分别累加再减 asum*zp 后乘 sc；并在 invoke_fused_moe_wna16_triton_kernel 里做 arch/block-M/block_size 门控，在 get_default_config 中为 on_gfx12x/on_gfx1100 增加 M 分档的 tile 选择，try_get_optimal_moe_config/fused_experts_impl 透传 has_zp。TritonWNA16Experts 也把 has_zp 传入 get_default_config。整体是纯 ROCm 性能优化，改动集中在 kernel 内部和默认配置表，未触及任何跨平台抽象接口；风险点在于新增 constexpr 分支较多、bitcast magic trick 对 dtype/shape 有隐含前提（已在分支条件中显式守卫），以及默认配置表仅对 gfx12x/gfx1100 生效。测试覆盖了 fast path 数值、tile 选择、fast path 门控与 USE_A32 门控。",
+      "tags": [
+        "performance",
+        "low-risk",
+        "moe",
+        "kernel",
+        "rocm"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[ROCm][Perf] Add group-aligned int4 W4A16 fast path in fused_moe_kernel_gptq_awq (#74496)\n\nSigned-off-by: 盯着一个问题想辙 <2264983696@qq.com>\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>\nCopilot-Session: ffe137cb-44b4-4ebd-946f-73de448ebf05\nCopilot-Session: 2d010807-c5f1-4fa1-a327-17b9b2a27ed7"
+    },
+    {
+      "sha": "537c0cbd2dfb611dcb7841b1380139688450a2fd",
+      "comment": "MRV2 CUDA graph 匹配逻辑重构：将 CudaGraphManager 中原先分散在 _init_candidates 里的 capture 描述符生成、decode 按请求数索引表、token-keyed 候选表和 _is_compatible 匹配，统一抽到新的 CudaGraphPlan 类；CudaGraphManager 增加 prepare_capture()（惰性构建并缓存 plan，支持 recapture 复用）和 _capture_descriptors() 生成器，capture 时通过可选 capture_descs 参数可指定当次 capture 使用的描述符；dispatch() 改为在 _graphs_captured 成立时调 plan.match()，参数名从 num_active_loras 改为 effective_num_loras；`_capture_descs` 字段被移除，所有外部读取改为 plan.capture_descs；needs_capture() 在 plan 未构建时通过迭代 _capture_descriptors() 判断；profile_cudagraph_memory 通过 manager.plan 获取 FULL 图数。这个 commit 是后续 'components release their own CUDA graphs' 的前置结构化改造。接口变化集中在 vllm/v1/worker/gpu/cudagraph_utils.py 内部（CudaGraphManager/ModelCudaGraphManager/plan），对 vllm-ascend 影响显著：NPUModelRunner (V2) 继承 GPUModelRunner，若其或 patch_v2 里的 speculator patch 读取 `_capture_descs` 或使用旧 dispatch 签名（num_active_loras）则失效；同时 vllm/v1/worker/gpu/* 的 speculator 变更命中 patch 影响映射的 `vllm_ascend/worker/patch_v2/patch_*_speculator.py`。",
+      "tags": [
+        "refactor",
+        "medium-risk",
+        "cudagraph",
+        "model-runner",
+        "spec-decode"
+      ],
+      "ascend_impact": {
+        "ascend_affected": true,
+        "functionality": "vllm/v1/worker/gpu/cudagraph_utils.py 的 CudaGraphManager 接口面变化：移除 `_capture_descs` 属性（改为 prepare_capture().capture_descs / plan.capture_descs）、新增 prepare_capture() 与 CudaGraphPlan、dispatch 的 num_active_loras 参数改为 effective_num_loras、capture() 新增仅本次生效的 capture_descs 关键字参数。NPUModelRunner (V2) 继承 GPUModelRunner 并复用 CudaGraphManager（ACL graph 侧也有对应的 manager 结构），vllm_ascend/worker/patch_v2 中对 speculator CUDA graph 管理器的 patch 若读取 `_capture_descs` 或调用旧 dispatch 签名会失效；需要把这些 patch 和任何直接访问 manager 内部字段的 NPU 代码改为通过 prepare_capture().capture_descs / plan.match()/ plan.capture_descs 访问。同步 vllm/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py 里的 SpeculatorCudaGraphManager 也改为通过 plan.match + capture_descs 参数调用。",
+        "testing": "MRV2 单元测试需要同步迁移：tests/v1/cudagraph/test_cudagraph_manager.py、test_breakable_cudagraph.py、tests/v1/spec_decode/test_dynamic_sd_cug.py、tests/v1/worker/test_gpu_model_runner_v2_cudagraph_profiling.py 均改为使用 prepare_capture()/plan.capture_descs/plan.match，且明确断言 plan 可复用。vllm-ascend 侧若存在复用 CudaGraphManager 或直接改写 `_capture_descs` 的 patch/测试，需要同步这套调用方式。",
+        "needs_test_update": true,
+        "suggested_test_areas": [
+          "vllm_ascend/worker/patch_v2/ (patch_*_speculator.py 及任何读取 _capture_descs / 调 dispatch 的 patch)",
+          "vllm_ascend/v2 或 worker/model_runner_v2 中 CUDA/ACL graph 匹配相关单测",
+          "tests/v1/cudagraph/ 中镜像 MRV2 manager 行为的 NPU 测试"
+        ]
+      },
+      "message": "[Refactor][MRV2] Match batch shapes before CUDA graph capture (#78041)\n\nSigned-off-by: Yizhou Liu <liu_yizhou@outlook.com>",
+      "deep_analysis": {
+        "ascend_affected_confirmed": true,
+        "affected_interfaces": [
+          "vllm.v1.worker.gpu.cudagraph_utils.CudaGraphManager: removed private _capture_descs, _decode_descs, _candidates, _init_candidates, and _is_compatible; added lazy CudaGraphPlan + prepare_capture(); capture_descs is now an immutable MappingProxyType and plan is cached across release_graphs()",
+          "vllm.v1.worker.gpu.cudagraph_utils.CudaGraphPlan: new class holding capture_descs, _decode_descs, _candidates and match()",
+          "vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils.SpeculatorCudaGraphManager.capture: now builds reachable descriptors from plan.match/plan.capture_descs instead of _decode_descs/_capture_descs",
+          "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.AutoRegressiveAclGraphManager._exclude_alltoall_full_graphs (and 310p AutoRegressiveAclGraphManager310 via inheritance)",
+          "vllm_ascend.worker.v2.aclgraph_utils.ModelAclGraphManager (and _310p ModelAclGraphManager310) via ExpertOffloadManager.prepare_graph_capture called in __init__",
+          "vllm_ascend.distributed.expert_transfer.expert_offload_manager.ExpertOffloadManager.prepare_graph_capture / dispatch_graph",
+          "vllm_ascend.worker.sentinel.graph_recovery._recover_v2_graphs",
+          "vllm-ascend tests that construct/fake CudaGraphManager internals: tests/ut/worker/v2/test_aclgraph.py, tests/ut/worker/test_v2_dummy_padding.py, tests/ut/worker/test_hbm_recapture_port.py, tests/ut/distributed/expert_transfer/test_graph.py, test_pool_graph_lifecycle.py, test_prefill_pipeline.py, tests/e2e/pull_request/one_card/test_expert_offload_a5.py"
+        ],
+        "adaptation_effort": "medium",
+        "adaptation_guide": "Upstream removed all graph-descriptor tables from CudaGraphManager and moved them into a new CudaGraphPlan built lazily by prepare_capture() (manager.plan). Any vllm-ascend access to _capture_descs/_decode_descs/_candidates/_init_candidates will now raise AttributeError, or silently miss filtering because descriptors are built later from the final compilation_config sizes. Concrete changes:\n\n1. vllm_ascend/distributed/expert_transfer/expert_offload_manager.py::prepare_graph_capture (lines ~643-666): stop rewriting graph_manager._capture_descs/_candidates/_decode_descs. Instead filter at descriptor-generation time by overriding/wrapping graph_manager._capture_descriptors (the new generator) with _supports_graph_descriptor, or override prepare_capture() in the Ascend manager to build a CudaGraphPlan from filtered decode/token-keyed lists. Do not mutate CudaGraphPlan.capture_descs (MappingProxyType); construct a fresh CudaGraphPlan so capture_descs, _candidates and request-indexed _decode_descs stay consistent. Ensure the filter is installed before any prepare_capture()/needs_capture() and that an already-built plan is invalidated/rebuild if graph_manager.plan is not None. Keep the partial(dispatch_graph, ...) wrapper as-is (dispatch signature unchanged).\n\n2. vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py::AutoRegressiveAclGraphManager._exclude_alltoall_full_graphs (lines ~88-119): it currently runs in __init__ against _capture_descs/_decode_descs/_candidates, which no longer exist and are not even built until the first prepare_capture()/capture(). Move this filtering into descriptor generation (e.g. override _capture_descriptors or prepare_capture to omit rejected FULL num_tokens), preserving the old semantics that the uniform decode table is truncated at the first rejected descriptor (filtering the sorted descriptor stream before CudaGraphPlan construction does this; if rebuilding CudaGraphPlan manually, rebuild all three structures). Note SpeculatorCudaGraphManager.capture(specialize_spec_tokens=True) now uses plan.match() and plan.capture_descs, so the filtered plan must be in place before capture; make filtering lazy (build plan on prepare_capture) rather than at __init__ so final capture sizes are honored.\n\n3. vllm_ascend/worker/sentinel/graph_recovery.py::_recover_v2_graphs (lines ~55-115): replace graph_manager._capture_descs / gm._capture_descs reads with prepare_capture().capture_descs (or graph_manager.plan.capture_descs) and handle tuple values instead of lists. Capture no longer recreates the descriptor plan; release_graphs() keeps manager.plan cached, so the 'rebuilt != descriptors' assertion becomes trivially true. If recovery must re-derive the plan from current configuration, clear manager.plan (and any Ascend filter state) before _recapture_model, then re-run prepare_capture(); also keep the existing _graphs_captured check (that attribute is unchanged).\n\n4. vllm_ascend/worker/v2/aclgraph_utils.py and _310p/worker/v2/model_runner.py/aclgraph.py: no signature changes needed for ModelCudaGraphManager.__init__, capture(capture_descs=...), dispatch(), needs_capture(), release_graphs() or captured_token_counts(). They work once ExpertOffloadManager.prepare_graph_capture is migrated; verify ModelAclGraphManager310 and AutoRegressiveAclGraphManager310 inherit the fixed behavior.\n\n5. Update vllm-ascend tests/fakes that set removed attributes or call _init_candidates: tests/ut/worker/v2/test_aclgraph.py (_parent_init, test_full_capture_static_kernel_warmup, _native_parent_init, test_a5_draft_full_graph_uses_descriptor_tokens), tests/ut/worker/test_v2_dummy_padding.py::_make_graph_manager, tests/ut/worker/test_hbm_recapture_port.py fake graph/plan, and all expert-offload tests using _capture_descs/_candidates/_decode_descs (test_graph.py, test_pool_graph_lifecycle.py, test_prefill_pipeline.py, e2e test_expert_offload_a5.py). Build plans with manager.prepare_capture()/CudaGraphPlan and assert on plan.capture_descs/plan.match().\n\nMinor: _maybe_ubatch_twin now refuses descriptors with max_query_len set; verify this does not change Ascend varlen-decode/ubatch capture expectations.",
+        "risk": "High if not adapted promptly: ModelAclGraphManager.__init__ calls expert_offload.prepare_graph_capture in its constructor, which dereferences graph_manager._capture_descs and will immediately raise AttributeError at model initialization for any model with expert offload; AutoRegressiveAclGraphManager.__init__ likewise crashes on _capture_descs for drafter MoE models. Sentinel graph recovery will crash/fail recapture checks because the attributes are gone and plan is cached across release. Behavioral risk after a mechanical port: filtering descriptors after plan creation leaves stale candidates/decode tables (wrong graph replay or shape mismatch), and building plans eagerly in __init__ now captures wrong sizes because upstream intentionally defers plan creation until after warmup selects final capture sizes. CudaGraphPlan.capture_descs is immutable, so mutating it like the old _capture_descs will fail; tests and type assumptions about list vs tuple also need adjustment."
+      }
+    },
+    {
+      "sha": "2bd4b40edc0d99aff90c8cb5eb1e98f8824eab68",
+      "comment": "将 NVIDIA Thor (sm_110) 纳入 SM100 家族构建与运行时门控：cmake 里在 CUDA 12.9/13.0 为 DeepGEMM、FlashMLA 增加 10.1a/11.0a 等 archs；cooperative_topk.cu 把支持 16-CTA cluster 的判定由 `major >= 10` 收紧为 `major == 10`（显式排除 sm_110，因为 Thor 的非 portable cluster 上限低于 16 CTAs）；sparse_attn_indexer、deep_gemm 的 UE8M0 / mx scales / varlen paged mqa logits 判断、DeepseekV4 / V41 / FlashMLA Sparse 的 supports_compute_capability 都补上 major == 11；indexer 里 fp4 门控、varlen paged mqa logits 支持、native decode 支持扩展到 110。测试也相应把 cooperative_topk 的跳过条件改为不包含 SM110，并新增 GLM-5.3 topk2048 稀疏 MLA 检验。这是纯 NVIDIA GPU 平台特定改动，涉及 CUDA C++ kernel、CMake、DeepGEMM/FlashMLA 后端支持能力和 sparse attention 门控，不影响 vllm-ascend（npU 使用 CANN/自有稀疏实现，不导入 flashmla/deep_gemm/cuda kernel）。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "attention",
+        "kernel",
+        "cuda"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Hardware] Admit sm_110 (Thor) into SM100-family build and runtime gates (#76913)\n\nSigned-off-by: Sophie Andreikina <idemetriss@gmail.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>\nCo-authored-by: Shengqi Chen <harry-chen@outlook.com>"
+    },
+    {
+      "sha": "c125c4055fccec87d4de4b8cc93a364bfeadae89",
+      "comment": "MRV2 CUDA graph 归属与释放机制重构：让 model runner、speculator、model_state 各自 release 自己持有的图。GPUModelRunner 新增 release_graphs()，统一调 speculator.release_graphs / cudagraph_manager.release_graphs / model_state.release_inner_cudagraphs，并在 supports_mm_inputs 时 clear encoder graphs，最后调用 current_platform.reset_global_graph_pool()；ModelState 新增 release_inner_cudagraphs hook，DeepseekV41/V41MetadataGraph/Zaya 等子类实现自己内部图的释放；Speculator 基类和各自的子类（AutoRegressive/DFlash/DraftModel/SingleForward）新增 release_graphs；CudaGraphManager.release_graphs 保留 plan 并清空 capture_stream，ModelCudaGraphManager 额外清空 outputs/hidden_states/aux/intermediate_tensors；CUDAGraphWrapper 与 BreakableCUDAGraphWrapper 移除 self.graph_pool，改为 capture 时动态查询 current_platform.get_global_graph_pool()；profile_cudagraph_memory 简化（通过临时换 global pool + runner.release_graphs 完成），_teardown_profiling_state 不再手动 clear model_state 的 encoder graph；ElasticEP 的 _release_cuda_graphs 改为调用 runner.release_graphs() 并删除自己维护的 _switch_to_fresh_graph_pool。这个改动同时改动了 vllm/v1/worker/gpu/*、vllm/compilation/cuda_graph.py、vllm/compilation/breakable_cudagraph.py 等核心 MRV2 组件，对 vllm-ascend 的 NPUModelRunner (V2)、ACLGraphWrapper / BreakableACLGraphWrapper、以及 worker/patch_v2 的 speculator patch 有直接影响。",
+      "tags": [
+        "refactor",
+        "medium-risk",
+        "cudagraph",
+        "model-runner",
+        "spec-decode",
+        "compilation"
+      ],
+      "ascend_impact": {
+        "ascend_affected": true,
+        "functionality": "影响 vllm-ascend 多个继承/镜像的接口：1) GPUModelRunner 新增 release_graphs()，NPUModelRunner (V2) 若覆写了相关释放逻辑（如旧 profile/ACL graph 清理代码）需要改为复用或对齐该接口，同时模型状态与 speculator 释放统一经由该入口；2) ModelState 新增 release_inner_cudagraphs hook，vllm_ascend 若有自定义 ModelState（例如在模型状态里持有额外图）需要实现该 hook 才能被释放；3) Speculator 基类新增 release_graphs，vllm_ascend/worker/patch_v2 中 patch speculator 或 draft 实现若覆写了相关方法需要对齐；4) ACLGraphWrapper 与 BreakableACLGraphWrapper 继承/镜像 CUDAGraphWrapper，其 `graph_pool` 实例属性被移除、改为 capture 时查询 current_platform.get_global_graph_pool()，NPU 侧 wrapper 必须同步移除 graph_pool 属性依赖并在 capture 时动态取 pool；5) 全局 graph pool 语义由各组件独立释放 + reset_global_graph_pool 承担，vllm_ascend 若之前在 ElasticEP/重配置等路径手动切换 NPU 图池，应该改为调用 runner.release_graphs()。此外 vllm/compilation/cuda_graph.py 中 CUDAGraphWrapper.capture_pool 现在在 capture 时使用 current_platform.get_global_graph_pool()，NPU 上 ACL graph wrapper 的 capture 也需要遵循同样的动态查询。",
+        "testing": "vllm-ascend 需要针对以下场景补测：1) NPUModelRunner.release_graphs 覆盖 model_state / speculator / cudagraph_manager 的统一释放；2) ACLGraphWrapper / BreakableACLGraphWrapper 在 pool 切换后的 recapture（尤其是 mem profile、elastic ep 二次 capture 后 pool 被丢弃且 recapture 成功）；3) ModelState 自定义实现 release_inner_cudagraphs 后的重 capture；4) speculator release_graphs 在 NPU 上是否清理了 query/draft cudagraph 记录。参考 vllm 侧测试变更：tests/v1/cudagraph/test_breakable_cudagraph.py::test_target_release_preserves_draft_replay、test_gpu_model_runner_v2_cudagraph_profiling.py::test_profile_cudagraph_memory_releases_speculator_graphs 等，可作为 NPU 对齐用例的模板。",
+        "needs_test_update": true,
+        "suggested_test_areas": [
+          "vllm_ascend/compilation/acl_graph.py (ACLGraphWrapper 的 graph_pool 依赖与 capture 时取 pool)",
+          "vllm_ascend/compilation/breakable_aclgraph.py (BreakableACLGraphWrapper 同类问题)",
+          "vllm_ascend/worker/model_runner_v2 / worker/model_runner_v1 中 release_graphs 与 profile/re-capture 相关路径",
+          "vllm_ascend/worker/patch_v2/ (patch_*_speculator.py 中 speculator release 适配)",
+          "tests/v1/cudagraph/ 与 tests/v1/worker/ 的 NPU/ACL graph 重 capture 与内存 profile 相关测试"
+        ]
+      },
+      "message": "[Refactor][MRV2] Let each component release its own CUDA graphs (#76697)\n\nSigned-off-by: Yizhou Liu <liu_yizhou@outlook.com>",
+      "architecture_impact": {
+        "affects_architecture": true,
+        "affected_interfaces": [
+          "vllm/compilation/cuda_graph.py"
+        ],
+        "recommend_refresh": true
+      },
+      "deep_analysis": {
+        "ascend_affected_confirmed": true,
+        "affected_interfaces": [
+          "vllm_ascend/worker/v2/spec_decode/dflash/speculator.py:AscendDFlashSpeculator.init_cudagraph_manager (reads removed DFlashSpeculator.query_cudagraph_manager)",
+          "vllm_ascend/worker/v2/spec_decode/dspark/speculator.py:AscendDSparkSpeculator.init_cudagraph_manager (reads removed DFlashSpeculator.query_cudagraph_manager)",
+          "vllm_ascend/worker/v2/spec_decode/dflash/aclgraph.py:DFlashAclGraphManager (DFlash manager now exposed as speculator.cudagraph_manager; inherits new CudaGraphManager.release_graphs semantics)",
+          "vllm_ascend/worker/v2/aclgraph_utils.py:ModelAclGraphManager / AscendGraphManagerMixin (CudaGraphManager.capture capture_descs kwarg and release_graphs contract)",
+          "vllm_ascend/_310p/worker/v2/aclgraph.py:ModelAclGraphManager310 and vllm_ascend/_310p/worker/v2/spec_decode/aclgraph.py:AutoRegressiveAclGraphManager310",
+          "vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py:AutoRegressiveAclGraphManager (specialize_spec_tokens now uses localized capture_descs instead of mutating _capture_descs)",
+          "vllm_ascend/worker/v2/spec_decode/dfly/aclgraph.py:DFlyAclGraphManager (CudaGraphManager.release_graphs clears capture_stream; breakable runner cleared per-manager)",
+          "vllm_ascend/compilation/acl_graph.py:ACLGraphWrapper (stores graph_pool at __init__ instead of resolving current_platform.get_global_graph_pool() at capture time)",
+          "vllm_ascend/compilation/breakable_aclgraph.py:BreakableACLGraphWrapper (inherits BreakableCUDAGraphWrapper which no longer has graph_pool and now resolves global pool at capture)",
+          "vllm_ascend/worker/sentinel/graph_recovery.py:_renew_graph_pool / _iter_speculator_graph_managers / _recover_v2_graphs",
+          "vllm_ascend/device_allocator/sleep_mem_optimized.py:AclGraphSleepWakeupManager.reset_graph_manager",
+          "vllm_ascend/patch/worker/patch_model_runner.py:initialize_kv_cache (full replacement of upstream GPUModelRunner.initialize_kv_cache that now calls release_graphs)",
+          "vllm_ascend/worker/v2/model_runner.py:NPUModelRunner.initialize_kv_cache / capture_model / graph_manager_wrapper",
+          "vllm_ascend/_310p/worker/v2/model_runner.py:Ascend310PModelRunner.initialize_kv_cache",
+          "vllm_ascend/worker/v2/model_states/* and AscendModelState subclasses (new ModelState.release_inner_cudagraphs hook)",
+          "vllm_ascend/worker/v2/spec_decode/* speculators (BaseSpeculator/DraftModelSpeculator.release_graphs and cudagraph_manager class attribute)",
+          "tests/ut/spec_decode/test_dflash2_v2.py, test_dspark_graph_contract.py, tests/ut/worker/test_dcp_speculator_metadata_v2.py, test_adaptive_verification.py, test_hbm_recapture_port.py, tests/e2e/.../test_qwen3_8_lilicorr.py (query_cudagraph_manager and graph-pool expectations)"
+        ],
+        "adaptation_effort": "medium",
+        "adaptation_guide": "1) Rename query_cudagraph_manager to cudagraph_manager in AscendDFlashSpeculator.init_cudagraph_manager (vllm_ascend/worker/v2/spec_decode/dflash/speculator.py) and AscendDSparkSpeculator.init_cudagraph_manager (vllm_ascend/worker/v2/spec_decode/dspark/speculator.py); this also fixes inherited DFlash2/XPress/LiLiCorr/DSpine/Tree speculators. Update corresponding unit/e2e tests to assert speculator.cudagraph_manager. Do not rely on a lingering query_cudagraph_manager attribute, since DraftModelSpeculator.release_graphs() only releases self.cudagraph_manager. 2) Update vllm_ascend/patch/worker/patch_model_runner.py:initialize_kv_cache to mirror upstream: before constructing the new ModelCudaGraphManager call `if self.cudagraph_manager is not None: self.release_graphs()` (and keep release ordering before new capture). Apply the same release/reset behavior in vllm_ascend/_310p/worker/v2/model_runner.py:initialize_kv_cache and any other full replacement of initialize_kv_cache. 3) Align vllm_ascend/compilation/acl_graph.py:ACLGraphWrapper with upstream wrapper semantics: stop binding self.graph_pool in __init__; resolve current_platform.get_global_graph_pool() at capture time (inside torch.npu.graph), or keep a property synced on reset. This is required now that runner.release_graphs() resets the global pool via current_platform.reset_global_graph_pool() and wrappers/capture_pool resolve the pool lazily; otherwise ACLGraphWrapper can capture into a stale/retired pool after profiling, FT recovery, or KV re-init. 4) Update vllm_ascend/worker/sentinel/graph_recovery.py:_renew_graph_pool to stop mutating removed wrapper.graph_pool/manager.pool attributes on upstream/breakable classes; rely on reset_global_graph_pool() (and refresh ACLGraphWrapper only if it still caches graph_pool). Also fix _recover_v2_graphs draft plan validation: upstream SpeculatorCudaGraphManager.capture no longer rewrites self._capture_descs when specialize_spec_tokens=True (specialized descriptors are passed as local capture_descs), so comparing _capture_descs-derived FULL descriptors against spec_gm.graphs will fail for dynamic speculative decoding/Ascend fused decode-metadata updates; derive/validate against specialized graph keys (e.g. spec_gm.graphs or specialist descriptors) instead. _iter_speculator_graph_managers can drop query_cudagraph_manager but keeping it is harmless. 5) Update vllm_ascend/device_allocator/sleep_mem_optimized.py:AclGraphSleepWakeupManager.reset_graph_manager to use runner.release_graphs() (after making ACLGraphWrapper pool resolution lazy) so it also clears ModelCudaGraphManager graph_outputs/hidden_states/aux_hidden_states/intermediate_tensors, model_state.release_inner_cudagraphs(), encoder graphs, and resets the global graph pool; if keeping manual iteration, ensure all manager attrs are covered. 6) Verify vllm_ascend EncoderAclGraphManager/encoder_runner clear path works with the new routing (runner.release_graphs calls encoder_runner.clear only when supports_mm_inputs; EncoderAclGraphManager inherits clear()). 7) Add release_inner_cudagraphs overrides on any Ascend model state that owns inner graphs (none currently capture inner NPUGraphs via the upstream hook, but EngramModelState/AscendModelState subclasses should implement it if they gain replay/mixed/encoder inner graphs). 8) Re-run vllm-ascend unit tests covering speculators, graph recovery, sleep/wake, and profiling after adapting expectations around _capture_descs, pool attributes, and cudagraph_manager naming.",
+        "risk": "High: the query_cudagraph_manager -> cudagraph_manager rename is a hard AttributeError on every DFlash/DSpark/DFlash2 graph-manager initialization. Graph-pool lifecycle changes are subtle: ACLGraphWrapper still binding pool at init while upstream resets the global pool in runner.release_graphs() can capture into a retired NPU graph pool (allocator use_count/stale-pool failures) during profiling, KV-cache re-init, sleep/wake, or FT recovery. The specialize_spec_tokens/_capture_descs change can break graph-recovery validation for dynamic speculative decoding, and patched initialize_kv_cache functions silently miss the new release_graphs call unless ported. Incorrect ordering of release/reset/recapture may also leave graph output aliases holding the old pool or double-release graphs."
+      }
+    },
+    {
+      "sha": "06d9cb878957df063b8d6b2c21452fa47e630fa3",
+      "comment": "AuxOutput 连接器的窗口越过 prompt 边界时的行为修复：InlineAuxOutputSchedulerConnector.cap_external_hit 与 ObjectAuxOutputSchedulerConnector.cap_external_hit 原来只用 num_hit（local + external 命中 tokens）与 emit_start 比较，导致 P/D 整段 prompt 的 KV 加载（num_hit == num_tokens）在窗口起点位于 prompt 末尾或之后时被误判为命中无效。修复后使用 `skipped = min(num_hit, request.num_tokens - 1)`，即承认 P/D 整段 prompt 加载仍会重算最后一个 prompt token，因此在 window.start > num_tokens - 1 时仍保留整段 prompt 的 external hit。测试里新增 test_window_past_the_prompt_keeps_whole_prompt_external_hits 与 test_window_past_the_prompt_loads_the_whole_prompt_through_the_scheduler 两个用例，并扩充了 test_connector_warns_when_refusing_external_hit 的参数矩阵。这是 aux_output_connector 的特定路径修复，改动只涉及该 connector 的 cap_external_hit 判定；vllm-ascend 不使用 aux_output_connector，NPU 侧 KV transfer connector 是独立实现（kv_p2p / kv_pool 等），不涉及该接口。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "kv-transfer",
+        "prefix-caching"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][AuxOutput] Keep whole-prompt KV loads for windows past the prompt (#78789)\n\nSigned-off-by: aoshen02 <aoshen@inferact.ai>"
+    },
+    {
+      "sha": "04eaaa35cab637a65c5d659ab188c4c0a61fe6c7",
+      "comment": "KV Offload CPU manager 的 prepare_load 优化：把原来通过 _prepare_load(record_access=True) 再 _release_commit_pins 的两步，改为一次性 _get_ready_chunks → 批量 _mark_demand（用 monotonic() 只调一次，观测值经 observe_histogram_batch 批量上报）→ pop 该请求的 commit pins，把已 pin 的 key 从 pins 中划掉、其余 key 重新 _pin，未 claim 的 pins 走 _drop_refs；_record_request_cache_access 直接按请求记录，避免每个 key 调用 _mark_demand 的 O(N) 时间戳调用。tiering manager 的 _prepare_load(record_access=False) 路径改回分别调用 _get_ready_chunks + _pin + _get_load_store_spec，不再复用一个方法。顺带在 _get_load_store_spec 里把“是否生成 rank_chunk_ids”由 `any(chunk.num_slots > 1)` 收紧为 `self._group_slot_layouts and any(...)`。这是 KV offload CPU 管理器内部实现整理，参数和返回值不变，调用面仅局限在 cpu/manager.py 与 tiering/manager.py；vllm-ascend 不直接使用这些内部实现。",
+      "tags": [
+        "performance",
+        "refactor",
+        "low-risk",
+        "kv-offload"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][KV Offload] Transfer commit pins directly and batch first-demand metrics in prepare_load (#79362)\n\nSigned-off-by: mizu <3203235490@qq.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "3b007229bd8881d90e838c639b96edf70099245c",
+      "comment": "KV Offload + MultiConnector 正确性修复：当 MultiConnector 中存在一个 unordered-load 的对端 connector（如 NIXL 那样的 NIXL read）且 OffloadingConnector 仍有 pending store 时，对端可能在 handle_preemptions 之后立即写目的 block，覆盖尚未读完的 store 源 block。修复：OffloadingConnectorMetadata 增加 jobs_to_wait 字段（子集语义），OffloadingConnectorScheduler 记录 _possible_peer_loads（在 update_state_after_alloc 与 set_load_jobs 钩子里根据可能的 peer load 收集目标 block），_stores_before_peer_loads 把这些目标 block 与 pending store 的 fenced_block_ids / deferred_fence_block_ids 做交集，得到 jobs_to_wait；worker.handle_preemptions 在 flush 后对 jobs_to_wait 调 worker.wait(jobs_to_wait)，且如果 TP > 1 再调 get_tp_group().barrier()（因为有 TP replica 无本地 store，仍必须参与 fence）。同时把 _FlushedResetJob 里的 pending_count/keys 合并为持有 TransferJobStatus 引用，新增 _LoadAllocation 结构；更新 ARCHITECTURE.md / CODE_PRINCIPLES.md 说明。新增 302 行的随机制压力测试（UnorderedPeerConnector 模拟对端立即写目的 block）以及 test_worker / test_multi_connector 新用例。此改动只影响 offloading connector 与 MultiConnector 的 offload 路径；vllm-ascend 有自己的 kv_p2p/kv_pool connector，不直接实例化 vllm 的 OffloadingConnector，也不依赖 jobs_to_wait 语义，因此无直接影响。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "kv-transfer",
+        "kv-offload",
+        "multi-connector"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][KV Offload] Protect pending stores from unordered MultiConnector loads (#78797)\n\nSigned-off-by: Kong-To <62915360+1ucayu@users.noreply.github.com>\nSigned-off-by: Sohom Chakraborty <16609933+sohom-cs@users.noreply.github.com>\nCo-authored-by: Sohom Chakraborty <16609933+sohom-cs@users.noreply.github.com>\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "7fc8550e6e7c3f0f25706f1f0572f350a3fb6ff1",
+      "comment": "KV Offload secondary tier 子类 backpressure 默认值继承修复：SecondaryTierManager 新增 ClassVar backpressure_profile（默认 None），FileSystemTierManager 设置 `\"fs\"`，ObjectStoreSecondaryTierManager 设置 `\"obj\"`；SecondaryTierFactory 在计算 backpressure detector defaults 时改为用 `tier_cls.backpressure_profile or tier_type` 传入 detector_cls.default_config(profile, locality=locality)，这样自定义子类（如从 FileSystemTierManager 派生）继承父类的 backpressure 默认阈值，而不是回到以自身类名为 key（查不到）默认空；显式配置的 backpressure 字段仍由 setdefault 保留优先。文档补充了这段说明；新增 test_custom_fs_tier_uses_fs_backpressure_defaults 用例。纯 KV Offload tiering 内部功能修复，不涉及接口；vllm-ascend 不使用这些 tier 类型。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "kv-offload"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][KV Offload] Inherit backpressure defaults in secondary tier subclasses (#78591)\n\nSigned-off-by: Jun Li <junli1026@gmail.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "81bbbf20617a0de269266b99bf06a8685af13c17",
+      "comment": "Fast Start / Weight Preload 的 WeightCacheKey 结构化重构：把原先扁平的 WeightCacheKey 拆成 ModelKey / ParallelKey / CacheKey / KernelKey / EngramKey 子 dataclass（均 pydantic dataclass，extra=\"forbid\"，frozen+slots），WeightCacheKey 只持有 vllm_version + 这些子 key，并提供 WeightCacheKey.from_vllm_config(vllm_config, model_config=None, *, is_draft=False) 统一构造；ModelKey.from_config / ParallelKey.from_config / CacheKey.from_config / KernelKey.from_config / EngramKey.from_config 各自从 config 提取字段；resolve_checkpoint(model_config) 基于 model_weights 回退 model + hash_checkpoint（本地 safetensors 头 hash）。新增 vllm/preload/fingerprint.py 承载 fingerprint 相关逻辑，原 protocol.py 中旧的扁平字段、from_model_config、hash_checkpoint、_hash_quant_config、hash_rope_parameters 全部移除；protocol.check_weight_cache_loader_support 与新 fingerprint 解耦；vllm/preload/utils.py 的 build_weight_cache_key 删除，各调用方（ipc_weight_cache_loader、model_share_loader、daemon、weight_seed）改用 WeightCacheKey.from_vllm_config；weight_seed/utils 里的 validate_weights_payload 改为 TypeAdapter(WeightCacheKey).validate_python，报错路径改为 `model.checkpoint` 等点分路径；seed_mismatches 的 checkpoint 特殊处理调整为 `model.checkpoint`。测试新增大量 key round-trip / payload 校验 / from_vllm_config 用例。这是 Weight Preload 子系统内部的结构化改造，字段名与序列化格式都变了（JSON wire 也变），但对外接口只是模块路径和类名不变，使用方都是 vllm 内部的 preload 加载器；vllm-ascend 不使用 weight preload 这些 loader（自定义 netloader/rfork 不依赖 WeightCacheKey），因此无直接影响。",
+      "tags": [
+        "refactor",
+        "medium-risk",
+        "model-loader",
+        "preload"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Fast Start][Refactor] Structure WeightCacheKey into per-config sub-keys (#79145)\n\nSigned-off-by: Isotr0py <Isotr0py@outlook.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "05aa931de1e7e56bccccb4e2290082c42f35f098",
+      "comment": "KV Offload 调度器性能优化：在空闲 decode 步跳过 write-candidate block tracking 和不必要的抢占扫描。新增 StoreTriggerHandler.needs_write_candidates，默认 True 保证安全；OnCompute 仅在 finished/draining 时跟踪，OnHandoff 仅在有 boundary state offload 时跟踪，OnPreemption 仅在 preempted_req_ids 非空时跟踪。调度器在批量构造 write_candidates 时先判断是否有待处理 job、running_freed_groups 或 handler 需要候选，否则清空并提前返回；同时复用 _current_batch_write_candidate_block_ids 避免每步重建 set，并用 isdisjoint 优化 chunk 检查。逻辑保持保守，新增测试覆盖空闲后复用 pending store block 及抢占重建。风险在于 needs_write_candidates 的判定若遗漏某种 handler 触发条件，可能导致该步未跟踪候选 block 而跳过零化，影响后续 store 正确性；默认 True 缓解新 trigger 风险。",
+      "tags": [
+        "performance",
+        "kv-offload",
+        "scheduler",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][KV Offload] Skip idle write-candidate tracking and preemption scans (#78508)\n\nSigned-off-by: Jad Yehya <jadyehya@hotmail.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "2c464bc9ffe2e3772c8d2d059e3575fc436c28b5",
+      "comment": "KV Offload 内部跨模块边界改用公共访问器：CPUOffloadingManager 新增 num_chunks 属性、SharedOffloadRegion 新增 row_stride 属性、ServerRole / P2PSession 分别新增 inflight_transfer_ids 属性；local.py 里的 _should_pin_worker_slots / _iter_pin_ranges / pin_mmap_region 改用 region.row_stride 和 region.base_tensor（不再访问私有 `_row_stride` / `_base`），pin_mmap_region 基址改为从 region.base_tensor 读，因此释放后的 region 会经 base_tensor 抛 RuntimeError；tiering manager 的 num_primary_chunks 计算改用 primary_tier.num_chunks；P2PSecondaryTierManager 的 shutdown drain 改用 session.inflight_transfer_ids；配套测试新增 test_pin_mmap_region_rejects_released_region、_FakeSession 补 inflight_transfer_ids。纯内部重构，新增的都是只读属性，不改变现有接口语义；vllm-ascend 不使用这些内部组件。",
+      "tags": [
+        "refactor",
+        "low-risk",
+        "kv-offload"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Refactor][KV Offload] Use public accessors across internal kv_offload boundaries (#79361)\n\nSigned-off-by: mizu <3203235490@qq.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "ee344acaa436a32837ca8703c023827330302f10",
+      "comment": "NIXL connector 新增 KV transfer 请求准备延迟指标：NixlKVConnectorStats 增加 prepare_duration 数组和 record_prepare(duration_s)；NixlBaseConnectorWorker 新增 _make_prepped_xfer 包装 nixl_wrapper.make_prepped_xfer，在成功返回后按 perf_counter_ns 记录时长（加 _xfer_stats_lock 以支持 push worker 后台线程与主线程的快照）；pull_worker / push_worker 的 make_prepped_xfer 调用点切换到 _make_prepped_xfer；get_kv_connector_stats 用 _xfer_stats_lock 保护 clone_and_reset；is_empty 改为 `not any(self.data.values())`；aggregate 用 setdefault 容忍旧 worker 缺失字段；reduce 新增 Avg/P90 prepare time (ms)，在 prepare 独立存在时即使 num_successful_transfers == 0 也上报；NixlPromMetrics 注册 vllm:nixl_prepare_time_seconds 直方图与对应的直方图桶（与 rust/src/metrics/src/scheduler/kv_connector/nixl.rs 保持一致）；Rust 侧 NixlStats / NixlMetrics 同步加上 prepare_duration / prepare_time_seconds，并补单测。NIXL 是 NVIDIA/网络后端，vllm-ascend 不使用 NixlConnector，无影响。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "kv-transfer",
+        "metrics",
+        "nixl"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Metrics][NixlConnector] Track KV transfer request preparation latency (#78983)\n\nSigned-off-by: Yuhan Zhou <zhouyuhan_@outlook.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "e2009d6db7f152022e04792a9bb743fe9aac6a63",
+      "message": "[Docs][KV Offload] Say when to send the CPU cache hints (#77932)\n\nSigned-off-by: Sohom Chakraborty <16609933+sohom-cs@users.noreply.github.com>\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: Philip Pesic <116986036+philippesic@users.noreply.github.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "40cde7737043e9e16458767694db5280c7a6b874",
+      "message": "[Test][DSv4.1] Allow host reads in StepRecorder._record under VLLM_GPU_SYNC_CHECK (#79471)\n\nSigned-off-by: Tony Lin <hlin99@163.com>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373",
+      "comment": "Spec decode 修复：StandaloneARSpeculator 中，当 num_reqs_padded > num_reqs 时，原代码只在 valid rows 写 input_ids，padding rows 残留上次 skip_drafts 步骤留下的 -1，而 draft embedding 会读取整个 graph batch 的所有 input_ids（在 attention 之前），导致 padding rows 上出现 -1 索引问题。修复：将 valid rows 的 copy 范围改为 `[:num_reqs]`（不再覆盖 padded rows），并在 num_reqs_padded > num_reqs 分支里对 `input_ids[num_reqs:num_reqs_padded]` 做 zero_()。同时新增 e2e 用例 test_draft_decode_padding_after_skipped_drafts：先跑 size=8 的生成（中间某步 skip drafts，所有 8 行 -1），再跑 size=7 的生成（触发 padded 到 8 后 replay 8-请求 FULL graph），验证没有 -1 索引污染。改动在 vllm/v1/worker/gpu/spec_decode/standalone_ar/speculator.py（属于 vllm/v1/worker/gpu/* 路径，命中 patch 影响映射 `vllm_ascend/worker/patch_v2/patch_*_speculator.py`），对 vllm-ascend 影响在于 NPU 的 draft speculator 若复用 StandaloneARSpeculator 或具有相同 input_buffers 语义，需要同步这一零化/范围调整，否则同一 bug 会在 NPU 上重现。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "spec-decode",
+        "model-runner"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "vllm/v1/worker/gpu/spec_decode/standalone_ar/speculator.py 中 input_buffers 的 padded rows 处理被修正：valid rows 只 copy [:num_reqs]，padding rows 在 num_reqs_padded > num_reqs 时显式 zero_。vllm_ascend 的 spec/decode 路径（vllm_ascend/spec_decode 下的 draft 类及 worker/patch_v2 中 patch 的 speculator 行为）若复用 StandaloneARSpeculator 或具有相同的 'input_buffers + spec decode padding rows' 语义，需要镜像这一修复（含 -1 残留的 zero 化）；若 NPU 走独立的 draft speculator 实现，则应确认其 padded rows 的 input_ids 语义是否也覆盖 'skip_drafts 后复用 FULL decode graph' 场景。",
+        "testing": "vllm-ascend 需要补一个对应的 e2e/单元用例：在 FULL decode CUDA graph + spec decode 路径下，先触发 skip_drafts 让 padding rows input_ids 停留在 -1，再以小 batch 复用更大 graph 尺寸，断言没有 -1 索引越界。参考 vllm 侧 tests/v1/e2e/spec_decode/draft_model/test_draft_model.py::test_draft_decode_padding_after_skipped_drafts 和 tests/v1/spec_decode/ 下与 standalone_ar 相关的用例。",
+        "needs_test_update": true,
+        "suggested_test_areas": [
+          "vllm_ascend/spec_decode/ 下的 draft/standalone-ar 相关 speculator 实现与测试",
+          "vllm_ascend/worker/patch_v2/ (patch_*_speculator.py 若涉及 input_buffers padding 语义)",
+          "tests/v1/e2e/spec_decode/draft_model/ 对应的 NPU e2e 用例镜像"
+        ]
+      },
+      "message": "[Bugfix][Spec Decode] Clear padded input IDs before standalone draft decode (#76906)\n\nSigned-off-by: tgghzyh <430211065@qq.com>\nCo-authored-by: mergify[bot] <37929162+mergify[bot]@users.noreply.github.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "deep_analysis": {
+        "ascend_affected_confirmed": false,
+        "affected_interfaces": [],
+        "adaptation_effort": "low",
+        "adaptation_guide": "",
+        "risk": ""
+      }
+    },
+    {
+      "sha": "362c923f3a48dcd3f3b6312e13326ef18b737149",
+      "comment": "KV Offload CPU management 的 retain lease 批量授予优化：RetentionLeases 里每次 _grant 从原先按 lease_id 逐个遍历 resident/missing（O(leases × keys)）改为一次性把 pending.ttls 里所有 lease_id 的 TTL 集合一起处理：先计算 resident / admitted / keys（frozenset），再遍历 ttls 做 lease 创建/刷新、MAX_LEASES 检查、expiry_heap 推进；key 计数从 _key_to_leases（dict[key, set[lease_id]]）改为 _num_leases（dict[key, int 计数），_Lease.keys 从 set 改为 frozenset（同请求多 lease 共享 keys 集合，变更即整集合替换）；_remove_lease → _remove_leases（批量，一次扫 keys 并用 Counter 统计引用计数，_drop_leases 减计数）；sweep_expired 收集所有到期 lease_id 一次 _remove_leases 处理。文档补充 '一个请求可携带多个 cpu.retain' 语义；测试新增 test_leases_of_one_request_end_one_by_one、test_leases_with_one_deadline_end_together、扩充 test_refreshed_lease_does_not_collect_evicted_keys 为多 lease_ids，并调整 _key_to_leases 断言为 _num_leases。这是 KV offload retention 内部优化，不涉及对外接口；vllm-ascend 不使用 KV offload CPU manager。",
+      "tags": [
+        "performance",
+        "low-risk",
+        "kv-offload"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][KV Offload] Grant the retain leases of a request in one pass (#77936)\n\nSigned-off-by: Sohom Chakraborty <16609933+sohom-cs@users.noreply.github.com>\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "c2f61f1e9894f2917ce34b7e5154afa421394a7b",
+      "message": "[Test][KV Offload] Keep CPU rows alive after store-handler shutdown (#57506)\n\nSigned-off-by: Alex <alex.tech.lab@outlook.com>\nSigned-off-by: AlexHuang <alex.tech.lab@outlook.com>\nCo-authored-by: OpenAI Codex <noreply@openai.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>",
+      "comment": "（自动判定）仅涉及 tests / docs / CI / 平台特化代码变更，不影响 vllm-ascend。",
+      "tags": [
+        "chore"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      }
+    },
+    {
+      "sha": "7aa615db27a40ecf94b9fb9e6e9c82759bc898cb",
+      "comment": "KV Offload events 优化：OffloadingEventsTracker 的 take_events 改为把连续描述同一组的 chunk 合并成单个 BlockStored 事件（新增 _continues_run：要求 parent_block_hash 衔接、kv_cache_spec_kind != MAMBA（state checkpoint 每个仍单独事件）、块数- token 数比例一致（windowed 组 token_ids 为空也能衔接）、group_idx/block_size/lora_id/lora_name 一致），多 run 时通过 _described_stored 展开 lookahead_token_ids / block_hashes / token_ids / extra_keys；Mamba 和 state checkpoint 仍每个 chunk 一个事件；文档同步说明。测试在 test_events.py 中更新（原按 per-chunk 计数改为断言合并后的 block_hashes/token_ids 顺序，并新增 gap/out_of_order/two_blocks_per_chunk/adapter id 变化/windowed/state checkpoint/extra_keys 等参数化用例）。这是 KV offload events 的纯内部优化与相关文档更新，不涉及对外接口；vllm-ascend 不使用该 events tracker。",
+      "tags": [
+        "performance",
+        "low-risk",
+        "kv-offload",
+        "kv-events"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][KV Offload] Send one BlockStored for chunks that follow each other (#78940)\n\nSigned-off-by: Sohom Chakraborty <16609933+sohom-cs@users.noreply.github.com>\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "1f942d1ff6e9fc6e980f50a272de5549b578f12e",
+      "comment": "KV Offload OnComputeStoreHandler 在下次 chunk 边界前跳过 store trigger 评估，减少每个 decode 步的候选选择和长度读取。新增 _next_offer_tokens，在 on_request_admitted、on_request_removed、reset 时维护；offer 后根据重试后的 next_idxs 与各 group tokens_per_chunk 计算下一次可提供 chunk 的最小 token 阈值；对于 resumable 请求用 max_offload_tokens，否则用 offload_token_limit，超过 limit 则置 maxsize。循环中若 num_computed_tokens + num_scheduled 未达到阈值则跳过 _offer。新增测试覆盖从 prompt 到 chunk 边界、prompt-only 重试和重新准入、resumable 多轮、多个 group 不同 chunk 大小等情况。风险是阈值计算与 retry/partial store 游标不一致时可能延迟必要 store；测试覆盖较充分。",
+      "tags": [
+        "performance",
+        "kv-offload",
+        "scheduler",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][KV Offload] Skip store trigger evaluation until the next chunk boundary (#79021)\n\nSigned-off-by: xiandan-erizo <xiandan.erizo@gmail.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "217461bfb6db2c0a9d3d7c23183f108d80fa2d2f",
+      "comment": "Tiering KV Offload 指标修复：新增 vllm:kv_offload_tiering_promotion_failed_requests，按 reason=no_space/transfer_error 计数，且每个请求每个 reason 只计一次；旧指标 promotion_allocation_failures 标记 DEPRECATED（v0.37 deprecate、v0.38 hidden、v0.39 移除）。实现上在 TieringMetricsTracker 的请求状态中记录 promotion_failures 集合，提供 has_promotion_without_space/on_promotion_without_space/on_promotion_allocation_failure/on_promotion_transfer_failure 统一去重；manager 在 set 超过 primary 容量、_claim_fetch 分配空间失败、has_space 失败及 job failed 时打点；Rust metrics 定义与 Python spec 文档同步。新增测试覆盖重复 commit、已准入后空间丢失、transfer_error/cancelled/request_over 区分、submit 抛异常无 tier 报告等。风险主要是计数器语义变化影响监控看板；旧指标保留为 deprecated。",
+      "tags": [
+        "bugfix",
+        "kv-offload",
+        "metrics",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][KV Offload] Count requests with a failed promotion by reason (#77393)\n\nSigned-off-by: Sohom Chakraborty <16609933+sohom-cs@users.noreply.github.com>\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "8f311e92bda951921fcee9edf0e80a8287e80893",
+      "comment": "KV Offload 传输指标记录方式重构：删除自定义 DirectionalTransferStats/TransferStats，OffloadingWorkerMetadata.transfer_stats 改为直接持有 OffloadingStats，worker 完成 transfer 时按 LOAD/STORE 的 BYTES/TIME/SIZE histogram 直接写入；scheduler 不再逐项把 TransferStats 翻译成 OffloadingConnectorStats，而是把 meta.transfer_stats 整体 aggregate 到 connector stats。aggregate 使用新的 OffloadingStats 并依次 aggregate self/other。测试更新为校验 metric_sections、零字节 store 记观测、跨 step/read 保留样本。风险是 OffloadingStats 的 metric name/聚合语义与原先 TransferStats 的兼容性，以及零字节样本行为变化；内部类型删除可能影响直接访问 transfer_stats.load/store 的 OOT 代码。",
+      "tags": [
+        "refactor",
+        "kv-offload",
+        "metrics",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[KV Offload] Record transfer metrics directly in OffloadingStats (#79317)\n\nSigned-off-by: wangheran <heran@bupt.edu.cn>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "08177c8bd2ca1429f10e7949bd27e0e98275dde3",
+      "comment": "P2P KV Offload 抓取逻辑修复：删除 ParentManager.is_landing 抽象方法及其 TieringOffloadingManager._is_landing 实现，ServerRole 不再过滤正在 landing 的 key，而是每轮直接对 demanded keys 调 parent.claim_hits；由 claim_hits 返回 pending/missing/job 驱动后续。移除 is_landing 后，pending 的 key 每轮都会重新 claim，直到 primary 中 ready 后被实际传输；若 chunk 被 invalidated，则下次 claim 能快速失败而不是等 serve timeout；若本地 GPU store 先落入 primary，则 fetch 立即 claim 到 ready chunk。新增测试覆盖 deferred secondary promotion 下 invalidated fast-fail、本地 store 先到先 claim，以及 session 每轮 claim 行为。风险是 claim_hits 幂等性和 per-round 开销增加，以及删除抽象方法会影响自定义 ParentManager 实现（保留实现也无害，但不再被调用）。",
+      "tags": [
+        "bugfix",
+        "kv-offload",
+        "p2p",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][KV Offload] Remove is_landing and claim demanded keys directly in _claim_fetch (#79155)\n\nSigned-off-by: yourskenny <1439294008@qq.com>\nCo-authored-by: Antigravity <noreply@google.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "051b29b9ed79ed25ddad64805c4afecc90df9502",
+      "comment": "Nemotron Shortcut NVIDIA 性能优化：新增 GDP prefill conv + head split + q/k L2 norm 单内核（gdp_conv_l2norm），通过 Cake 生成的 TVM-FFI 绑定按 SM100/SM103 架构 JIT，按 token 数选择 direct_small/direct/staged 三种实现；同时在 MoE staged runner 中支持 FlashInfer NVLink one-sided all-to-all，复用 transport 的 dispatch/combine 并保持与同步路径一致；NVFP4 experts 允许 flashinfer_nvlink_one_sided，增加 full graph 中 join 逻辑、DCP NVFP4 KV compaction 场景的 joins_in_full_graph 标志，以及 SDSA metadata 的 update_draft_decode_metadata 支持。改动大量新增 .cu/.h 与 setup.py package_data，测试覆盖 one-sided 传输、量化后重叠、graph piece/full graph 行为、GDP kernel 数值容差与 conv state 位级一致性。风险高：新增 15k+ 行 CUDA 生成代码、依赖 FlashInfer JIT 与特定 SM 架构、all-to-all 与 graph capture 交互复杂；但均为 NVIDIA 专用路径，非 Ascend。",
+      "tags": [
+        "performance",
+        "model",
+        "cuda",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Perf][Model] Nemotron Shortcut: overlap the one-sided all-to-all and fuse the GDP prefill conv (#77301)\n\nSigned-off-by: Tomer Asida <57313761+tomeras91@users.noreply.github.com>\nCo-authored-by: amitz-nv <203509407+amitz-nv@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>"
+    },
+    {
+      "sha": "ac49322b66197d383517c1dc9d0288fa330b8b02",
+      "comment": "FS KV Offload 复制布局修复：FileMapper 记录 ranks_share_one_file（parallel_agnostic 为 True 时 rank 被强制为 0，所有 worker 映射同一文件）；FSOffloadingSpec 将其暴露为 replicated_layout。新增测试验证 replicated MLA 多 rank 共享 _r0 单文件、非 replicated TP 仍保留 per-rank 文件。该变更本身只记录布局属性，未直接改写入协议，但为后续“单 writer 发布复制文件”提供判定依据。风险是 replicated_layout 的使用方若误判共享文件并发写可能引入竞争；测试覆盖基本布局映射。",
+      "tags": [
+        "bugfix",
+        "kv-offload",
+        "fs",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][KV Offload] Publish replicated FS files from one writer (#74824)\n\nSigned-off-by: AlexHuang <alex.tech.lab@outlook.com>\nSigned-off-by: Cursor Agent <cursoragent@cursor.com>\nCo-authored-by: Cursor Agent <cursoragent@cursor.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "80f6b93738b5f754eb3062d62e62eb48a226be47",
+      "comment": "FSOffloadingSpec 支持 store_trigger=on_preemption：STORE_TRIGGERS_ALLOWED 增加 StoreTrigger.ON_PREEMPTION；FSLoadStoreSpec 实现 SupportsChunkSelection.select_chunks，使抢占 spill 可被拆成 urgent/background chunks；FSOffloadingManager.prepare_store 对候选 key 做顺序去重，确保不拆分存储时与去重后的 GPU spec 对齐；文档补充 on_preemption 在 FS 下复用被 spill 的 GPU block 会等待冲突写完成。新增测试覆盖真实 FS manager 的抢占 spill、urgent/background split、GPU cache reset 后 prefix reload、chunk selection 和 hit 不重写。风险在于 FS 写 I/O 阻塞 step 的行为以及抢占路径的 job 清理；测试覆盖较完整。",
+      "tags": [
+        "feature",
+        "kv-offload",
+        "fs",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[KV Offload] Support store_trigger=\"on_preemption\" in FSOffloadingSpec (#79158)\n\nSigned-off-by: Mengmj <34678846+Mengmj@users.noreply.github.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "11fe4dba2a474999d16fd6f4c34a28e2e89c80b3",
+      "comment": "KV Offload Mamba state 对齐修复：在计算 group 可命中 token 时，对 requires_cow_source 的 group（Mamba/recurrent state）也要求按 tokens_per_chunk 向下取整，与 max_load_tokens 的整 chunk 约束一致，避免 hit 结束在 Mamba block 内部时误加载该 block 末尾的 state。新增测试覆盖 SWA/DFlash 混合 group 下 hit 只加载边界处 Mamba state；更新 multi-connector 测试，使 SWA 截断到 Mamba chunk 内部时回退到前一 state。风险是此改动会降低部分命中长度（预期行为），需要确认其他 requires_cow_source group 的语义确实要求整 chunk 对齐。",
+      "tags": [
+        "bugfix",
+        "kv-offload",
+        "scheduler",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][KV Offload] Fix wrong output when a Mamba state is loaded past the hit (#79134)\n\nSigned-off-by: Andrushika <69671930+Andrushika@users.noreply.github.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "a3c6130ef17c3458f5e6acd8120332836bcc2f9d",
+      "comment": "CPU KV Offload 热路径重构与自定义 policy 接口简化：CachePolicy.insert 从批量 keys/chunks/positions 改为单 key/chunk/position（position 可为 None），文档同步；CPUOffloadingManager 循环逐个调用 policy.insert，并去掉 evictable_existing 预计算，统一在需要时按 protected keys 计算 evictable slots；LRU/ARC policy 的 insert 简化为单条插入并抽取 _track_running/_push_evictable；EvictionIndex.add_sorted 改为逐条 add。删除部分批量优化和分支。风险是公共 CachePolicy 接口 breaking change，外部自定义 policy 必须迁移；单条插入可能增加 Python 调用开销，但简化逻辑。测试大量迁移到新签名。",
+      "tags": [
+        "refactor",
+        "kv-offload",
+        "cpu-offload",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Refactor][KV Offload] Simplify CPU offloading hot paths from #77818 (#79286)\n\nSigned-off-by: mizu <3203235490@qq.com>\nCo-authored-by: vllm-agent <claw@inferact.ai>"
+    },
+    {
+      "sha": "3c0ca6fc30728a5168744f7d31ab8122bca8de4f",
+      "comment": "KV Offload 滑动窗口 decode 边界存储修复：在 hybrid full-attention + sliding-window 模型下，允许在正常 stop/length/repetition/abort（含 output processor 检测的 stop string）时存储最后对齐的 decode window，即使 prompt 只在 decode 阶段达到首个可复用块边界。新增 decode_alignment、_decode_window、_decode_window_end，要求 retention_interval=0、offload_prompt_only=false、blocks_per_chunk=1、非 resumable，且窗口内所有 page 存在；支持 regular 和 sparse sliding window，preemption 后仍可用，跳过 DFlash。scheduler 在 running 时按 SWA reach 截断可零化范围，避免释放被读页；candidates 在 finished 时 revisit tail，并把 decode_tail 直接标入 block mask（考虑 DCP 复制布局）。新增大量测试覆盖 lookahead、DCP 复制、复用页跳过、stop string、sparse、preempt 等。风险是 finish-time 存储路径复杂，涉及页可用性判定和 preemption 后状态；测试矩阵较大。",
+      "tags": [
+        "bugfix",
+        "kv-offload",
+        "scheduler",
+        "medium-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][KV Offload] Store the sliding window at the last aligned decode boundary (#78273)\n\nSigned-off-by: Mikhail Kostryukov <mike@triptrack.net>\nCo-authored-by: OpenAI Codex <noreply@openai.com>\nCo-authored-by: Claude <noreply@anthropic.com>"
+    },
+    {
+      "sha": "01fe3ae220e709c1c660004db061da1f2089d5d5",
+      "comment": "MoE shared experts aux stream 当前流修复：SharedExperts.maybe_forward_async 在 CUDA-alike 平台上改用 torch.cuda.stream(self._stream) 上下文，而不是裸 with self._stream；这样 torch.cuda.set_stream 会同步维护 vllm 的 current_stream()，即使用户层在 aux stream 内再次进入 torch.cuda.stream 上下文（如 AITER split-K GEMM），退出后 current_stream() 也不会停留在 aux stream，保证 overlap 的 fork/join 发生在正确流上。非 CUDA-alike 平台保持裸 self._stream 行为。新增测试验证 shared experts 内部进入 stream context 后 current_stream() 不变。风险是仅修复 CUDA/ROCm stream 语义；对 NPU 分支无改动。",
+      "tags": [
+        "bugfix",
+        "moe",
+        "low-risk"
+      ],
+      "ascend_impact": {
+        "ascend_affected": false,
+        "functionality": "无影响",
+        "testing": "无影响",
+        "needs_test_update": false,
+        "suggested_test_areas": []
+      },
+      "message": "[Bugfix][MoE] Keep current_stream() in step around the shared-expert aux stream (#79359)\n\nSigned-off-by: Stefan Koncarevic <Stefan.Koncarevic@amd.com>"
+    }
+  ],
+  "architecture_based_on_sha": "f26d9f432ced7b1087d02d29bffed2249df1a18e",
+  "architecture_generated_at": "2026-10-12T06:16:11.453660+08:00"
+}
